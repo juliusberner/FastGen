@@ -39,15 +39,14 @@ the layout of the checkpoints released with the paper.
 
 import contextlib
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import nn
 
-from fastgen.networks.network import FastGenNetwork
-from fastgen.networks.utils.pdd_mixin import CHANNEL_LAYOUTS
+from fastgen.networks.lora_utils import LoRAMixin
+from fastgen.networks.utils.final_linear import FinalLinearSpec, make_variant
 from fastgen.utils.basic_utils import nested_get, nested_set
-from fastgen.utils.module import module_state_names
 from fastgen.utils.tree_utils import per_modality
 import fastgen.utils.logging_utils as logger
 
@@ -251,53 +250,28 @@ class PTDOutputProj(nn.Module):
         return torch.cat([coefficients, mean_velocity], dim=-2).flatten(-3)
 
 
-@dataclass
-class PTDSpec:
-    """Per-architecture description of the layers PTD adapts.
-
-    ``final_linear``, ``channel_layout`` and ``out_channels_path`` have the meaning of the ``PDDSpec`` fields
-    of the same name and likewise accept one value or a ``{modality: value}`` mapping.
+@dataclass(kw_only=True)
+class PTDSpec(FinalLinearSpec):
+    """Per-architecture description of the layers PTD adapts: the final linear layer(s) of
+    ``FinalLinearSpec`` and the ``nn.Linear`` layers that get a per-hop LoRA.
 
     Args:
-        final_linear: Dotted path to the final ``nn.Linear`` from the network instance, or
-            ``{modality: path}`` for a multimodal network.
-        channel_layout: ``"patch_major"`` or ``"channel_major"``.
         lora_roots: Dotted paths to the modules searched for LoRA targets.
         lora_targets: Suffixes of the qualified names, relative to a root, of the ``nn.Linear`` layers that
             get a per-hop LoRA.
-        out_channels_path: Dotted path to the latent channel count; required for ``"patch_major"``.
+
+    ``out_channels_path`` is required for ``"patch_major"``.
     """
 
-    final_linear: Union[str, Mapping[str, str]]
-    channel_layout: Union[str, Mapping[str, str]]
     lora_roots: Tuple[str, ...]
     lora_targets: Tuple[str, ...]
-    out_channels_path: Optional[Union[str, Mapping[str, str]]] = None
 
     def __post_init__(self):
+        super().__post_init__()
         for key in self.final_linears:
             layout = self.resolve(self.channel_layout, key)
-            if layout not in CHANNEL_LAYOUTS:
-                raise ValueError(
-                    f"channel_layout must be one of {CHANNEL_LAYOUTS}, got {layout!r}"
-                    + (f" for modality {key!r}" if key is not None else "")
-                )
             if layout == "patch_major" and self.resolve(self.out_channels_path, key) is None:
                 raise ValueError("patch_major layout needs out_channels_path")
-
-    @property
-    def final_linears(self) -> Dict[Optional[str], str]:
-        """``{modality: path}``; the sole key is ``None`` for a unimodal spec."""
-        if isinstance(self.final_linear, str):
-            return {None: self.final_linear}
-        return dict(self.final_linear)
-
-    @staticmethod
-    def resolve(value: Any, key: Optional[str]) -> Any:
-        """Read a per-modality spec field for *key*, or broadcast a single value."""
-        if key is not None and isinstance(value, Mapping):
-            return value.get(key)
-        return value
 
 
 def _wrap_linears(root: nn.Module, targets: Sequence[str], wrap: Callable[[nn.Linear], nn.Module]) -> int:
@@ -313,19 +287,23 @@ def _wrap_linears(root: nn.Module, targets: Sequence[str], wrap: Callable[[nn.Li
     return num_wrapped
 
 
-class PTDMixin:
+class PTDMixin(LoRAMixin):
     """Mixin that turns a rectified-flow ``FastGenNetwork`` into a PTD student.
 
     Combine with a base network via ``make_ptd``. The student has one hop expert per interval of its
     default student grid. Only the adapters and the curvature heads train; the trunk stays the base model
     and, with the adapters disabled, is the teacher.
+
+    The adapter policy is ``LoRAMixin``'s (trainability, adapter-only state, frozen base in
+    ``precision_model``), over the per-hop adapters and curvature heads, which exist from construction
+    and are plain modules instead of PEFT layers.
     """
 
     # Set by ``make_ptd``; may also be passed as ``ptd_spec=`` to ``__init__``.
     PTD_SPEC: Optional[PTDSpec] = None
 
-    # Attribute overrides applied around teacher calls (``SharedBaseTeacher``); PTD needs none.
-    base_model_overrides: Optional[Dict[str, Any]] = None
+    # The per-hop LoRA pairs and the curvature heads (``PTDOutputProj.fan_chead``).
+    adapter_name_markers: Tuple[str, ...] = ("lora_", "fan_chead")
 
     def __init__(
         self,
@@ -380,35 +358,22 @@ class PTDMixin:
                 f"(roots {spec.lora_roots}, targets {spec.lora_targets})."
             )
 
-        output_paths: Dict[Optional[str], str] = {}
-        enabled = getattr(self, "modalities", None)
-        for key, path in spec.final_linears.items():
-            if key is not None and enabled is not None and key not in enabled:
-                continue
+        output_paths = spec.enabled_final_linears(self)
+        for key, path in output_paths.items():
             base = nested_get(self, path, separator=".")
             if not isinstance(base, nn.Linear):
                 raise TypeError(f"PTD final layer at '{path}' must be nn.Linear, got {type(base).__name__}.")
             layout = spec.resolve(spec.channel_layout, key)
-            patch_factor = 1
-            if layout == "patch_major":
-                out_channels = nested_get(self, spec.resolve(spec.out_channels_path, key), separator=".")
-                if base.out_features % out_channels != 0:
-                    raise ValueError(
-                        f"out_features={base.out_features} is not divisible by out_channels={out_channels}."
-                    )
-                patch_factor = base.out_features // out_channels
-            projection = PTDOutputProj(base, self._hop_ref, curve_terms, patch_factor, layout)
+            projection = PTDOutputProj(base, self._hop_ref, curve_terms, spec.patch_factor(self, key, base), layout)
             nested_set(self, path, projection, separator=".")
-            output_paths[key] = path
         if not output_paths:
             raise ValueError(
                 f"PTDSpec named no output projection for {type(self).__name__} "
-                f"(spec paths {sorted(spec.final_linears.values())}, enabled modalities {enabled})."
+                f"(spec paths {sorted(spec.final_linears.values())}, "
+                f"enabled modalities {getattr(self, 'modalities', None)})."
             )
         # Paths rather than modules: storing the layers again would register them twice.
-        self._ptd_output_paths: Union[str, Dict[str, str]] = (
-            output_paths[None] if isinstance(spec.final_linear, str) else output_paths
-        )
+        self._ptd_output_paths: Union[str, Dict[str, str]] = spec.like_spec(output_paths)
 
         self.requires_grad_(True)
         logger.info(
@@ -421,39 +386,10 @@ class PTDMixin:
         """The output projection(s), preserving the spec's unimodal or multimodal structure."""
         return per_modality(lambda path: nested_get(self, path, separator="."), self._ptd_output_paths)
 
-    # ------------------------------------------------------------------
-    # Adapter policy; mirrors ``LoRAMixin`` for bases that do not derive from it
-    # ------------------------------------------------------------------
-
     @property
     def lora_enabled(self) -> bool:
+        """The per-hop adapters exist from construction."""
         return True
-
-    def _is_adapter_tensor(self, name: str) -> bool:
-        """Whether the qualified tensor ``name`` belongs to a per-hop adapter or curvature head."""
-        return "lora_" in name or "fan_chead" in name
-
-    def adapter_state_dict(self) -> Dict[str, torch.Tensor]:
-        """State dict restricted to the per-hop adapters and curvature heads."""
-        return {name: tensor for name, tensor in self.state_dict().items() if self._is_adapter_tensor(name)}
-
-    def requires_grad_(self, requires_grad: bool = True):
-        """ "Trainable" means the per-hop adapters and curvature heads; the base stays frozen."""
-        nn.Module.requires_grad_(self, False)
-        if requires_grad:
-            for name, parameter in self.named_parameters():
-                if self._is_adapter_tensor(name):
-                    parameter.requires_grad_(True)
-        return self
-
-    def _fixed_precision_overrides(self) -> Dict[str, torch.dtype]:
-        """Keep the frozen base in ``precision_model``; only the adapters use the optimization precision."""
-        overrides = super()._fixed_precision_overrides()
-        if self.precision_model is not None:
-            for name in module_state_names(self, exclude=self._nearest_nested_modules()):
-                if not self._is_adapter_tensor(name):
-                    overrides.setdefault(name, self.precision_model)
-        return overrides
 
     @contextlib.contextmanager
     def adapters_disabled(self):
@@ -521,10 +457,4 @@ def make_ptd(
     Module-level wrappers should pass ``module=__name__`` so the generated class is importable as a
     network ``_target_`` from the module where it is bound.
     """
-    if not issubclass(base_cls, FastGenNetwork):
-        raise TypeError(f"PTD can only wrap a FastGenNetwork, got {base_cls.__name__}")
-    name = name or f"{base_cls.__name__}PTD"
-    namespace: Dict[str, Any] = {"PTD_SPEC": spec}
-    if module is not None:
-        namespace["__module__"] = module
-    return type(name, (mixin_cls, base_cls), namespace)
+    return make_variant(base_cls, mixin_cls, {"PTD_SPEC": spec}, "PTD", name, module)

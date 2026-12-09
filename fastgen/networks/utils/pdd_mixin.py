@@ -41,8 +41,8 @@ import torch.nn.functional as F
 
 from einops import rearrange
 
-from fastgen.networks.network import FastGenNetwork
 from fastgen.networks.noise_schedule import ShiftedRFNoiseSchedule
+from fastgen.networks.utils.final_linear import CHANNEL_LAYOUTS, FinalLinearSpec, make_variant
 from fastgen.utils.tensor import assert_tensor, einsum_without_autocast, expand_like, high_precision_dtype
 from fastgen.utils.basic_utils import nested_get, nested_set
 from fastgen.utils.tree_utils import (
@@ -56,17 +56,6 @@ from fastgen.utils.tree_utils import (
 )
 import fastgen.utils.logging_utils as logger
 
-
-# Supported output-channel layouts for the widened final linear.
-#   - "patch_major":   teacher rows are laid out as (patch, C); heads are inserted
-#                       between them  -> (patch, heads, C).
-#   - "channel_major": teacher rows are laid out as (C, patch); heads are inserted
-#                       before the channel axis -> (heads, C, patch).
-# In both cases the rule is: the head axis is inserted immediately *before* the
-# channel axis so that, after the architecture's own unpatchify/unpack, the
-# output channel dim reads ``(heads, C)`` and can be split with
-# ``output.unflatten(channel_dim, (grid_size, -1))``.
-CHANNEL_LAYOUTS = ("patch_major", "channel_major")
 
 # Single-predecessor explicit RK tableaus on the shared primary clock. Each
 # stage ``(fraction, source)`` evaluates the teacher at the shared time whose
@@ -113,54 +102,13 @@ def _validate_finite_nonzero_tensor(value: torch.Tensor, name: str = "value") ->
 
 
 @dataclass
-class PDDSpec:
+class PDDSpec(FinalLinearSpec):
     """Per-architecture adapter describing the final linear layer(s) for PDD.
 
-    Every field accepts a single value (unimodal network, tensor output) or a
-    ``{modality: value}`` mapping (one output projection per modality, dict
-    output); single values broadcast across a mapping-valued ``final_linear``.
-
-    Args:
-        final_linear: Dotted attribute path to the final ``nn.Linear`` from
-            the network instance (e.g. ``"transformer.proj_out"``), or
-            ``{modality: path}`` for a multimodal network.
-        channel_layout: Axis order of the teacher's output features:
-            ``"patch_major"`` (patch axis before channel) or
-            ``"channel_major"`` (channel before patch). Determines how
-            the PDD head axis is interleaved so the output channel axis reads
-            ``(heads, C)``. Required, because ``patch_major`` additionally
-            needs ``out_channels`` while ``channel_major`` needs nothing.
-        out_channels_path: Optional dotted path to the latent channel count
-            ``C`` (e.g. ``"transformer.config.out_channels"``). Used only for
-            ``patch_major``, unless overridden at construction.
+    The fields are those of ``FinalLinearSpec``: ``final_linear``, ``channel_layout``, which determines how
+    the PDD head axis is interleaved so the output channel axis reads ``(heads, C)``, and
+    ``out_channels_path``, which the ``out_channels`` given at construction overrides.
     """
-
-    final_linear: Union[str, Mapping[str, str]]
-    channel_layout: Union[str, Mapping[str, str]]
-    out_channels_path: Optional[Union[str, Mapping[str, str]]] = None
-
-    def __post_init__(self):
-        for key in self.final_linears:
-            layout = self.resolve(self.channel_layout, key)
-            if layout not in CHANNEL_LAYOUTS:
-                raise ValueError(
-                    f"channel_layout must be one of {CHANNEL_LAYOUTS}, got {layout!r}"
-                    + (f" for modality {key!r}" if key is not None else "")
-                )
-
-    @property
-    def final_linears(self) -> Dict[Optional[str], str]:
-        """``{modality: path}``; the sole key is ``None`` for a unimodal spec."""
-        if isinstance(self.final_linear, str):
-            return {None: self.final_linear}
-        return dict(self.final_linear)
-
-    @staticmethod
-    def resolve(value: Any, key: Optional[str]) -> Any:
-        """Read a per-modality spec field for *key*, or broadcast a single value."""
-        if key is not None and isinstance(value, Mapping):
-            return value.get(key)
-        return value
 
 
 class PDDLinear(torch.nn.Linear):
@@ -452,10 +400,9 @@ class PDDMixin:
         # which would double-register them as child modules and duplicate their params in
         # state_dict / FSDP. The stored paths preserve the spec's scalar-or-dict modality
         # structure so ``per_modality`` can dispatch over the resolved layers uniformly.
-        final_linear_paths: Dict[Optional[str], str] = {}
-        enabled = getattr(self, "modalities", None)
+        final_linear_paths = spec.enabled_final_linears(self)
         for key, path in spec.final_linears.items():
-            if key is not None and enabled is not None and key not in enabled:
+            if key not in final_linear_paths:
                 logger.info(f"[PDD] Skipping '{path}': modality '{key}' is not enabled on this network")
                 continue
             self._widen_final_linear(
@@ -465,18 +412,13 @@ class PDDMixin:
                 load_pretrained=load_pretrained,
                 is_meta=is_meta,
             )
-            final_linear_paths[key] = path
         if not final_linear_paths:
             raise ValueError(
                 f"PDDSpec named no widenable output projection for {type(self).__name__} "
                 f"(spec paths {sorted(spec.final_linears.values())}, "
-                f"enabled modalities {enabled})."
+                f"enabled modalities {getattr(self, 'modalities', None)})."
             )
-        self._pdd_final_linear_paths: Union[str, Dict[str, str]] = (
-            final_linear_paths[None]
-            if isinstance(spec.final_linear, str)
-            else {key: path for key, path in final_linear_paths.items() if key is not None}
-        )
+        self._pdd_final_linear_paths: Union[str, Dict[str, str]] = spec.like_spec(final_linear_paths)
 
     def pdd_base_grid(self, device: Optional[torch.device] = None) -> torch.Tensor:
         """Build the canonical PDD base grid in scheduler timestep precision."""
@@ -541,23 +483,9 @@ class PDDMixin:
                 f"got {type(orig).__name__}. PDD only supports linear final layers."
             )
 
-        if layout == "channel_major":
-            # grid is the outermost axis -> patch grouping is not needed
-            patch_factor = 1
-        else:  # patch_major: C is required to place grid between patch and channels
-            out_channels_path = spec.resolve(spec.out_channels_path, key)
-            if out_channels is None and out_channels_path is not None:
-                out_channels = nested_get(self, out_channels_path, separator=".")
-            if out_channels is None:
-                raise ValueError(
-                    f"patch_major layout needs out_channels: pass it at init or set "
-                    f"out_channels_path in the spec (final_linear='{path}')."
-                )
-            if orig.out_features % out_channels != 0:
-                raise ValueError(
-                    f"out_features={orig.out_features} is not divisible by " f"out_channels={out_channels}."
-                )
-            patch_factor = orig.out_features // out_channels
+        # channel_major: the grid is the outermost axis, so no patch grouping is needed (1).
+        # patch_major: C is required to place the grid between patch and channels.
+        patch_factor = spec.patch_factor(self, key, orig, out_channels)
 
         new_linear = self._make_pdd_linear(key, orig, patch_factor, layout)
 
@@ -1083,14 +1011,4 @@ def make_pdd(
     RF-specific ``PDDMixin``; another scheduler-specific mixin can reuse this
     factory.
     """
-    if not issubclass(base_cls, FastGenNetwork):
-        raise TypeError(f"PDD can only wrap a FastGenNetwork, got {base_cls.__name__}")
-    if not isinstance(mixin_cls, type):
-        raise TypeError(f"mixin_cls must be a class, got {type(mixin_cls).__name__}")
-    if module is not None and not isinstance(module, str):
-        raise TypeError(f"module must be a string or None, got {type(module).__name__}")
-    name = name or f"{base_cls.__name__}PDD"
-    namespace = {"PDD_SPEC": spec}
-    if module is not None:
-        namespace["__module__"] = module
-    return type(name, (mixin_cls, base_cls), namespace)
+    return make_variant(base_cls, mixin_cls, {"PDD_SPEC": spec}, "PDD", name, module)

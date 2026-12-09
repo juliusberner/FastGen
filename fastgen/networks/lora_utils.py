@@ -80,6 +80,10 @@ class LoRAMixin:
 
     _lora_enabled: bool = False
 
+    # Substrings that mark the qualified names of adapter tensors. A mixin whose adapters hold further
+    # modules extends them.
+    adapter_name_markers: Tuple[str, ...] = ("lora_",)
+
     # Attribute name of the module the adapter is injected into (set from the config).
     lora_base_name: str = "transformer"
 
@@ -199,7 +203,7 @@ class LoRAMixin:
         super().requires_grad_(False)
         num_lora = 0
         for name, p in self.named_parameters():
-            if "lora_" in name:
+            if self._has_adapter_marker(name):
                 p.requires_grad_(True)
                 num_lora += 1
 
@@ -207,13 +211,17 @@ class LoRAMixin:
         logger.info(f"Froze base weights; {num_lora} LoRA tensors and {num_extra} extra modules are trainable.")
         return self
 
+    def _has_adapter_marker(self, name: str) -> bool:
+        """Whether the qualified tensor ``name`` carries one of ``adapter_name_markers``."""
+        return any(marker in name for marker in self.adapter_name_markers)
+
     def _is_adapter_tensor(self, name: str) -> bool:
         """Whether the qualified tensor ``name`` is a LoRA tensor or belongs to an extra trainable module.
 
         Structural selection -- ``requires_grad`` flips don't change it."""
         base_prefix = f"{self.lora_base_name}." if self.lora_base_name else ""
         prefixes = tuple(f"{base_prefix}{path}." for path in self.lora_extra_trainable_modules)
-        return "lora_" in name or name.startswith(prefixes)
+        return self._has_adapter_marker(name) or name.startswith(prefixes)
 
     def adapter_state_dict(self) -> Dict[str, torch.Tensor]:
         """State dict restricted to the adapter: LoRA tensors plus the extra modules' params and buffers."""
