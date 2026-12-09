@@ -190,11 +190,13 @@ Tensor and multimodal dict inputs are supported; modality losses are summed.
 
 **File:** [`ptd.py`](ptd.py) | **Reference:** [Feng et al. (2026)](https://arxiv.org/abs/2610.11498)
 
-PTD trains one expert per interval ("hop") of the student grid: a LoRA and two output heads on a frozen trunk that,
-with the adapters off, is also the teacher. One forward predicts the hop's mean velocity and a few curvature
-coefficients, which together parameterize the student's path over the hop. The teacher is read twice on that path and
-the student's velocity profile is fit to the two reads; on the last hop the mean velocity regresses a teacher Euler
-march instead. Sampling takes one step per hop with the mean velocity; the curvature head is a training scaffold.
+PTD trains one expert per interval ("hop") of the student grid: a LoRA on a frozen trunk that, with the adapters
+off, is also the teacher. One forward predicts the hop's mean velocity and a few curvature coefficients, which
+together parameterize the student's path over the hop. The teacher is read twice on that path and the student's
+velocity profile is fit to the two reads; on the last hop the mean velocity regresses a teacher Euler march instead.
+Sampling takes one step per hop with the mean velocity. The curvature heads are a training scaffold and no part of
+the network: like a fake score, they are a model root of their own (`curve_head`) with their own optimizer and
+checkpoint entry, so the network's state holds what sampling needs.
 Training is data-free and lockstep: every rank trains the same hop in an iteration and the end of the hop is carried
 to the next one with [`CarryCallback`](../../callbacks/carry.py).
 
@@ -204,10 +206,13 @@ to the next one with [`CarryCallback`](../../callbacks/carry.py).
 - `net.lora_rank`, `net.curve_terms`: Rank of the per-hop LoRA and number of curvature coefficients of a network built with [`make_ptd`](../../networks/utils/ptd_mixin.py).
 - `student_sample_type`: Hop transition in training and sampling. `"ode"` takes the Euler step; `"sde"` (default) keeps the clean end of the hop's chord (`points_to_x0` of the hop's two ends, on each modality's own noise path) and draws the noise of the next node afresh, at every transition but the last.
 - `loss_config.march_last_hop`, `loss_config.march_steps`, `loss_config.march_shift`: Teacher march on the last hop, its number of Euler steps and the time shift under which its nodes are uniform.
-- `loss_config.inner_steps`, `loss_config.inner_lr`: Adam steps on the trained hop's curvature head after every optimizer step (`0` disables them). Their least-squares statistics need IEEE float32 matmuls, the default `trainer.tf32_matmul=False`.
+- `loss_config.inner_steps`: Additional optimizer steps of the curvature heads of the trained hop in every iteration, on the same gradient: these heads take `1 + inner_steps` steps per visit.
+- `curve_head_optimizer`, `curve_head_scheduler`: Optimizer and scheduler of the curvature heads; unset, they follow `net_optimizer` and `net_scheduler`. The method config clips one gradient norm over `net` and `curve_head`.
 - `loss_config.modality_lossnorm`: Divide each modality's loss by its own detached value.
 - `teacher`: Leave unset; the teacher is the student's trunk with the adapters disabled.
 
-Tensor and multimodal dict inputs are supported. Checkpoints of the released PTD students use the same adapter layout.
+Tensor and multimodal dict inputs are supported. Checkpoints of the released PTD students use the same adapter layout
+and keep their curvature heads inside the network (`fan_chead`); a non-strict load, the default of the inference
+scripts, skips those tensors.
 
 **Configs:** [`WanT2V/config_ptd.py`](../../configs/experiments/WanT2V/config_ptd.py), [`WanT2V/config_ptd_14b.py`](../../configs/experiments/WanT2V/config_ptd_14b.py), [`MiniMaxH3/config_ptd.py`](../../configs/experiments/MiniMaxH3/config_ptd.py), [`MiniMaxH3/config_ptd_6step.py`](../../configs/experiments/MiniMaxH3/config_ptd_6step.py)

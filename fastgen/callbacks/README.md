@@ -7,7 +7,7 @@ Training callbacks for FastGen. All callbacks inherit from `Callback` and hook i
 | Callback | Description |
 |----------|-------------|
 | [`EMACallback`](ema.py) | Exponential Moving Average updates (constant, power, or halflife schedules) |
-| [`GradClipCallback`](grad_clip.py) | Gradient norm clipping with NaN/Inf handling |
+| [`GradClipCallback`](grad_clip.py) | Gradient norm clipping with NaN/Inf handling, of one model or of one norm over several |
 | [`WandbCallback`](wandb.py) | Weights & Biases logging (metrics, images, videos, audio); accepts pluggable [log modules](#log-modules) for extra per-step processing |
 | [`GPUStatsCallback`](gpu_stats.py) | GPU memory and utilization logging |
 | [`MemTrackerCallback`](gpu_mem_profiler.py) | GPU memory profiling with HTML visualizations |
@@ -16,7 +16,6 @@ Training callbacks for FastGen. All callbacks inherit from `Callback` and hook i
 | [`ForcedWeightNormCallback`](forced_weight_norm.py) | Forced weight normalization (EDM2) |
 | [`CTScheduleCallback`](ct_schedule.py) | Consistency training curriculum schedule |
 | [`CarryCallback`](carry.py) | Atomically carries a method-owned state dictionary across training iterations; validation carry is opt-in |
-| [`InnerLoopCallback`](inner_loop.py) | Checkpoints the Adam moments of a method-owned inner loop (PTD's curvature heads), so a resumed run continues it |
 | [`RankConsistencyCallback`](rank_consistency.py) | Debug aid: checks low-memory XOR fingerprints of buffers and optional replicated parameters across ranks every N iterations |
 
 ## Usage

@@ -12,8 +12,10 @@ parameterize the student's path over the whole hop of signed length ``dt``::
 
 with Legendre polynomials ``P_j``. The basis vanishes at both ends, so the hop
 ends at ``x_k + dt * h`` for any coefficients: sampling uses ``h`` alone and the
-curvature head is a training scaffold. The velocity along the path is
-``h + sum_j b_j'(tau) c_j``.
+curvature heads are a training scaffold. They are a model root of their own
+(``curve_head``) next to the network, with their own optimizer and checkpoint
+entry, like the fake score of a distribution-matching method. The velocity
+along the path is ``h + sum_j b_j'(tau) c_j``.
 
 Training reads the teacher twice per hop, at one time in each half of the hop
 and at the corresponding points of the student's own path, and fits the
@@ -28,20 +30,21 @@ iteration, and the detached end of the hop is carried to the next iteration
 (``CarryCallback``). ``student_sample_type="sde"`` replaces the noise of that
 state at every transition but the last, in training and in sampling alike.
 The experts of the other hops take the optimizer step with a zero gradient, so
-a momentum optimizer keeps moving them between their visits.
+a momentum optimizer keeps moving them between their visits. With
+``loss_config.inner_steps``, the curvature heads of the trained hop take that
+many additional optimizer steps on the gradient of the iteration.
 
 Handles both unimodal (plain tensor) and multimodal (dict-of-tensors) inputs.
 """
 
 from __future__ import annotations
 
-import time
 from typing import Any, Callable, Dict, TYPE_CHECKING
 
 import torch
-import torch.distributed as dist
-from torch.distributed.tensor import DTensor, distribute_tensor
 
+from fastgen.configs.instantiate import instantiate
+from fastgen.configs.opt import get_scheduler
 from fastgen.methods import FastGenModel
 from fastgen.methods.backward_simulation import attach_trajectory_carry, resolve_trajectory_point
 from fastgen.networks.lora_utils import SharedBaseTeacher
@@ -94,26 +97,6 @@ def _to_loss_precision(x: torch.Tensor) -> torch.Tensor:
     return x.to(torch.promote_types(x.dtype, torch.float32))
 
 
-def _write_parameter(parameter: torch.Tensor, value: torch.Tensor) -> None:
-    """Write the full tensor ``value``, identical on every rank, into a parameter that FSDP2 may have sharded."""
-    value = value.to(device=parameter.device, dtype=parameter.dtype)
-    with torch.no_grad():
-        if isinstance(parameter, DTensor):
-            local = distribute_tensor(value, parameter.device_mesh, parameter.placements).to_local()
-            parameter.to_local().copy_(local)
-        else:
-            parameter.copy_(value)
-
-
-def _full_tensor(parameter: torch.Tensor) -> torch.Tensor:
-    return parameter.full_tensor() if isinstance(parameter, DTensor) else parameter
-
-
-def _all_reduce(tensor: torch.Tensor) -> None:
-    if dist.is_available() and dist.is_initialized():
-        dist.all_reduce(tensor)
-
-
 class PTDModel(FastGenModel):
     """Parametric Trajectory Distillation of a network built with ``make_ptd``."""
 
@@ -129,15 +112,11 @@ class PTDModel(FastGenModel):
             raise ValueError(f"march_steps must be positive, got {loss_config.march_steps}.")
         if loss_config.inner_steps < 0:
             raise ValueError(f"inner_steps must be non-negative, got {loss_config.inner_steps}.")
-        if loss_config.inner_steps > 0 and loss_config.inner_lr <= 0:
-            raise ValueError(f"inner_lr must be positive, got {loss_config.inner_lr}.")
         if loss_config.march_shift is not None and loss_config.march_shift <= 0:
             raise ValueError(f"march_shift must be positive or None, got {loss_config.march_shift}.")
         super().__init__(config)
-        # Least-squares statistics of the curvature heads, collected per accumulation round and
-        # consumed after the optimizer step; Adam moments of the inner loop per (hop, modality).
-        self._inner_statistics: Dict[tuple[int, str | None], list[dict[str, Any]]] = {}
-        self._inner_moments: Dict[tuple[int, str | None], dict[str, Any]] = {}
+        # Hops whose curvature heads take additional optimizer steps in this iteration.
+        self._inner_hops: set[int] = set()
         self._march_logged = False
 
     def build_model(self):
@@ -157,6 +136,9 @@ class PTDModel(FastGenModel):
             )
         self.load_student_weights_and_ema()
         self.build_teacher()
+        if not self.config.inference:
+            # Only the training read takes curvature coefficients; sampling needs no heads.
+            self.curve_head = self.net.init_curve_head()
 
     def build_teacher(self):
         # Without an explicit teacher, the student's trunk with the adapters off is the teacher.
@@ -312,10 +294,8 @@ class PTDModel(FastGenModel):
         t_end = student_grid[hop + 1].expand(batch_size)
         hop_length = t_end - t_start
         march = loss_config.march_last_hop and hop == num_hops - 1
-        inner_loop = loss_config.inner_steps > 0 and not march and torch.is_grad_enabled()
-        if inner_loop:
-            for projection in self._output_projections().values():
-                projection.fan_chead.capture = True
+        if loss_config.inner_steps > 0 and not march and torch.is_grad_enabled():
+            self._inner_hops.add(hop)
 
         prediction = per_modality(
             _to_loss_precision, self.net(state, t_start, condition=condition, hop=hop, curve=True)
@@ -355,9 +335,6 @@ class PTDModel(FastGenModel):
             # Last hop: the mean velocity regresses the marched one; no curvature target.
             loss = per_modality(torch.nn.functional.mse_loss, mean_velocity, target)
         else:
-            if inner_loop:
-                self._collect_inner_statistics(hop, coefficients, reads, [s - mean_slopes for s in slopes])
-
             # Mean/deviation split of the two-read least-squares loss: the same value, with the mean equation
             # routed to the mean velocity and the deviation equation to the coefficients.
             def least_squares(velocity, coeffs, mean_read, first, second):
@@ -399,181 +376,28 @@ class PTDModel(FastGenModel):
         return loss_map, x0_approx, next_state
 
     # ------------------------------------------------------------------
-    # Curvature-head inner loop
+    # Optimization
     # ------------------------------------------------------------------
 
-    def _output_projections(self) -> Dict[str | None, Any]:
-        """The output projections by modality; the sole key is ``None`` for a unimodal network."""
-        projections = self.net.ptd_output_projections
-        return dict(projections) if isinstance(projections, DICT_TYPES) else {None: projections}
+    def init_optimizers(self):
+        """Initialize the optimizers and schedulers of the network and of the curvature heads."""
+        super().init_optimizers()
+        if self.config.loss_config.inner_steps > 0 and self.grad_scaler.is_enabled():
+            # The additional steps would bypass the scaler: its unscaling, and its skip of non-finite gradients.
+            raise NotImplementedError("loss_config.inner_steps does not support FP16 loss scaling (grad scaler).")
+        config = self.config
+        optimizer_config = config.net_optimizer if config.curve_head_optimizer is None else config.curve_head_optimizer
+        scheduler_config = config.net_scheduler if config.curve_head_scheduler is None else config.curve_head_scheduler
+        self.curve_head_optimizer = instantiate(optimizer_config, model=self.curve_head)
+        self.curve_head_lr_scheduler = get_scheduler(self.curve_head_optimizer, scheduler_config)
+        # The heads of every hop as the optimizer holds them: FSDP swaps a module's parameters while it runs.
+        self._curve_head_hop_parameters = [self.curve_head.hop_parameters(hop) for hop in range(self.net.ptd_hops)]
 
-    def _collect_inner_statistics(
-        self, hop: int, coefficients: TensorOrDict, reads: list[TensorOrDict], slopes: list[torch.Tensor]
-    ) -> None:
-        """Accumulate the normal equations of the curvature heads for the deviation equation of this batch.
+    def get_optimizers(self, iteration: int) -> list[torch.optim.Optimizer]:
+        return [self.net_optimizer, self.curve_head_optimizer]
 
-        The heads are linear, so their least-squares problem is determined by ``S = sum z z^T`` over the head
-        inputs ``z = [features; 1]`` (the features alone for a head without a bias) and ``B = sum z b^T`` with
-        the per-token targets ``b``: the read
-        deviations mapped back to the head's output layout through the network's linear unpatchify, which
-        autograd provides. ``slopes`` are the centred velocity weights of the reads, ``[batch, K]`` each.
-        """
-        curve_terms = self.net.curve_terms
-        weights = torch.stack([s[0].detach() for s in slopes])  # [reads, K]: the read times are batch-uniform
-        gram = (weights.T @ weights).float()
-        for key, projection in self._output_projections().items():
-            head = projection.fan_chead
-            coeffs = coefficients if key is None else coefficients[key]
-            features, output = head.captured
-            head.capture, head.captured = False, None
-            with torch.no_grad():
-                modality_reads = [(read if key is None else read[key]).float() for read in reads]
-                mean_read = sum(modality_reads) / len(modality_reads)
-                target = 0.0
-                energy = 0.0
-                for read_weights, read in zip(weights, modality_reads):
-                    deviation = (read - mean_read).unsqueeze(1)
-                    energy += float(deviation.pow(2).sum())
-                    target = (
-                        target + read_weights.float().view(1, curve_terms, *([1] * (deviation.dim() - 2))) * deviation
-                    )
-            # Token selection and output scale of the unpatchify, then the per-token targets in the head layout.
-            selection = torch.autograd.grad(coeffs.sum(), output, retain_graph=True)[0]
-            head_target = torch.autograd.grad((coeffs.float() * target).sum(), output, retain_graph=True)[0]
-            with torch.no_grad():
-                width = output.shape[-1]
-                selection = selection.reshape(-1, width).float()
-                rows = (selection.abs().sum(dim=-1) > 0).nonzero(as_tuple=False).squeeze(1)
-                selected = selection[rows]
-                scale = float(selected.mean()) if selected.numel() else 1.0
-                if selected.numel() and float((selected - scale).abs().max()) > 1e-3 * abs(scale):
-                    raise RuntimeError(
-                        "The curvature-head inner loop requires the head-to-output map to be a scaled permutation."
-                    )
-                features = features.reshape(-1, features.shape[-1])
-                head_target = head_target.reshape(-1, width)
-                has_bias = head.heads[hop].bias is not None
-                dim = features.shape[-1] + int(has_bias)
-                normal = torch.zeros(dim, dim, device=features.device, dtype=torch.float32)
-                moment = torch.zeros(dim, width, device=features.device, dtype=torch.float32)
-                # Chunked, so the selected rows are never materialized at once. The sums need IEEE float32
-                # matmuls, the default of ``trainer.tf32_matmul``.
-                for chunk in rows.split(4096):
-                    z = features.index_select(0, chunk).float()
-                    if has_bias:
-                        z = torch.cat([z, z.new_ones(z.shape[0], 1)], dim=1)
-                    normal.addmm_(z.T, z)
-                    moment.addmm_(z.T, head_target.index_select(0, chunk).float())
-                self._inner_statistics.setdefault((hop, key), []).append(
-                    {
-                        "normal": normal.cpu(),
-                        "moment": moment.cpu(),
-                        "gram": gram.cpu(),
-                        "count": float(rows.numel()),
-                        "energy": energy,
-                        "scale": scale,
-                    }
-                )
-
-    def _inner_loop_step(self, iteration: int) -> None:
-        """Take ``inner_steps`` Adam steps on the curvature head of the trained hop alone.
-
-        The objective is the deviation equation of the whole batch: all accumulation rounds and, through an
-        all-reduce of every gradient, all ranks. Every rank applies the identical update and writes its own
-        shard. The Adam moments persist per (hop, modality); ``InnerLoopCallback`` checkpoints them, so a
-        resumed run continues the inner loop instead of restarting it.
-        """
-        statistics, self._inner_statistics = self._inner_statistics, {}
-        loss_config = self.config.loss_config
-        beta1, beta2, eps = 0.9, 0.99, 1e-8
-        projections = self._output_projections()
-        start = time.time()
-        for (hop, key), rounds in sorted(statistics.items(), key=lambda item: (item[0][0], str(item[0][1]))):
-            normals = [r["normal"].to(self.device) for r in rounds]
-            moments = [r["moment"].to(self.device) for r in rounds]
-            grams = [r["gram"].to(self.device) for r in rounds]
-            scales = [r["scale"] for r in rounds]
-            totals = torch.tensor(
-                [sum(r["count"] for r in rounds), sum(r["energy"] for r in rounds)],
-                dtype=torch.float64,
-                device=self.device,
-            )
-            _all_reduce(totals)
-            count, energy = float(totals[0]), float(totals[1])
-
-            linear = projections[key].fan_chead.heads[hop]
-            # FSDP may keep the shards on the CPU; the update itself runs on the method's device.
-            weight = _full_tensor(linear.weight).detach().to(self.device, torch.float32)
-            if linear.bias is not None:
-                bias = _full_tensor(linear.bias).detach().to(self.device, torch.float32)
-                weight = torch.cat([weight, bias.unsqueeze(1)], dim=1)
-            else:
-                weight = weight.clone()
-            rows, dim = weight.shape
-            # The head's rows read (patch, K, C), see ``PTDOutputProj``; the read weights couple the K axis.
-            layout = (projections[key].patch_factor, grams[0].shape[0], -1, dim)
-
-            def residual(w: torch.Tensor) -> float:
-                """Deviation-equation residual of the whole batch at ``w``, for the log."""
-                terms = torch.zeros(2, dtype=torch.float64, device=self.device)
-                for normal, moment, gram, scale in zip(normals, moments, grams, scales):
-                    quadratic = torch.einsum("pjci,pkci->jk", (w @ normal).view(layout), w.view(layout))
-                    terms[0] += scale * scale * (gram * quadratic).sum()
-                    terms[1] += 2.0 * (w * moment.T).sum()
-                _all_reduce(terms)
-                return float(terms[0] - terms[1]) + energy
-
-            state = self._inner_moments.setdefault(
-                (hop, key), {"m": torch.zeros(rows, dim), "v": torch.zeros(rows, dim), "t": 0}
-            )
-            first, second = state["m"].to(self.device), state["v"].to(self.device)
-            residual_before, initial = residual(weight), weight.clone()
-            for _ in range(loss_config.inner_steps):
-                gradient = torch.zeros_like(weight)
-                for normal, moment, gram, scale in zip(normals, moments, grams, scales):
-                    coupled = torch.einsum("jk,pkci->pjci", gram, (weight @ normal).view(layout))
-                    gradient += 2.0 * scale * scale * coupled.reshape(rows, dim)
-                    gradient -= 2.0 * moment.T
-                _all_reduce(gradient)
-                gradient /= max(count, 1.0)
-                state["t"] += 1
-                first.mul_(beta1).add_(gradient, alpha=1.0 - beta1)
-                second.mul_(beta2).addcmul_(gradient, gradient, value=1.0 - beta2)
-                first_hat = first / (1.0 - beta1 ** state["t"])
-                second_hat = second / (1.0 - beta2 ** state["t"])
-                weight -= loss_config.inner_lr * first_hat / (second_hat.sqrt() + eps)
-            state["m"], state["v"] = first.cpu(), second.cpu()
-            residual_after = residual(weight)
-
-            if linear.bias is not None:
-                _write_parameter(linear.weight, weight[:, :-1].contiguous())
-                _write_parameter(linear.bias, weight[:, -1].contiguous())
-            else:
-                _write_parameter(linear.weight, weight)
-            logger.info(
-                f"[PTD] iteration {iteration} hop {hop}{'' if key is None else ' ' + key}: curvature-head inner loop, "
-                f"deviation R2 {1.0 - residual_before / max(energy, 1e-30):+.4f} -> "
-                f"{1.0 - residual_after / max(energy, 1e-30):+.4f}, "
-                f"update rms {float((weight - initial).pow(2).mean().sqrt()):.3e} ({time.time() - start:.1f}s)"
-            )
-
-    def inner_loop_state(self) -> dict[str, dict[str, Any]]:
-        """The Adam moments of the inner loop by ``"<hop>:<modality>"``, for a checkpoint."""
-        return {
-            f"{hop}:{'' if key is None else key}": {"m": state["m"].clone(), "v": state["v"].clone(), "t": state["t"]}
-            for (hop, key), state in self._inner_moments.items()
-        }
-
-    def load_inner_loop_state(self, state: dict[str, dict[str, Any]]) -> None:
-        """Restore the Adam moments returned by ``inner_loop_state``."""
-        self._inner_moments = {}
-        for name, moments in state.items():
-            hop, _, key = name.partition(":")
-            self._inner_moments[(int(hop), key or None)] = {
-                "m": moments["m"].clone(),
-                "v": moments["v"].clone(),
-                "t": int(moments["t"]),
-            }
+    def get_lr_schedulers(self, iteration: int) -> list[torch.optim.lr_scheduler.LRScheduler]:
+        return [self.net_lr_scheduler, self.curve_head_lr_scheduler]
 
     def optimizers_schedulers_step(self, iteration: int) -> None:
         # An iteration trains one hop, and the experts of the other hops have no gradient. With a zero
@@ -584,9 +408,59 @@ class PTDModel(FastGenModel):
                 for parameter in group["params"]:
                     if parameter.grad is None:
                         parameter.grad = torch.zeros_like(parameter)
+        hops, self._inner_hops = self._inner_hops, set()
+        if hops:
+            self._repeat_curve_head_step(hops)
         super().optimizers_schedulers_step(iteration)
-        if self._inner_statistics:
-            self._inner_loop_step(iteration)
+
+    def _repeat_curve_head_step(self, hops: set[int]) -> None:
+        """Take ``inner_steps`` optimizer steps on the curvature heads of ``hops`` alone.
+
+        The steps reuse the gradient of the iteration, reduced over every rank and accumulation round, and
+        precede the step that every parameter takes: the heads of the trained hop move ``1 + inner_steps``
+        optimizer steps along it at the learning rate of the iteration.
+        """
+        optimizer = self.curve_head_optimizer
+        trained = {id(parameter) for hop in hops for parameter in self._curve_head_hop_parameters[hop]}
+        idle = [
+            (parameter, parameter.grad)
+            for group in optimizer.param_groups
+            for parameter in group["params"]
+            if id(parameter) not in trained
+        ]
+        # An optimizer skips the parameters without a gradient.
+        for parameter, _ in idle:
+            parameter.grad = None
+        try:
+            for _ in range(self.config.loss_config.inner_steps):
+                optimizer.step()
+        finally:
+            for parameter, gradient in idle:
+                parameter.grad = gradient
+
+    @property
+    def model_dict(self):
+        """Return the student, its EMA networks, and the curvature heads."""
+        model_dict = super().model_dict
+        if hasattr(self, "curve_head"):
+            model_dict["curve_head"] = self.curve_head
+        return model_dict
+
+    @property
+    def optimizer_dict(self):
+        """Return all initialized optimizers."""
+        optimizer_dict = super().optimizer_dict
+        if hasattr(self, "curve_head_optimizer"):
+            optimizer_dict["curve_head"] = self.curve_head_optimizer
+        return optimizer_dict
+
+    @property
+    def scheduler_dict(self):
+        """Return all initialized learning-rate schedulers."""
+        scheduler_dict = super().scheduler_dict
+        if hasattr(self, "curve_head_lr_scheduler"):
+            scheduler_dict["curve_head"] = self.curve_head_lr_scheduler
+        return scheduler_dict
 
     # ------------------------------------------------------------------
     # Train step

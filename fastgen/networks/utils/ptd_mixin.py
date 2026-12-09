@@ -26,28 +26,34 @@ one adapter set per hop on a frozen trunk:
 
 * ``HopLoRALinear``: a frozen ``nn.Linear`` plus one LoRA pair per hop.
 * ``PTDOutputProj``: replaces an output projection. A per-hop LoRA on the frozen
-  projection predicts the hop's mean velocity ``h``; a zero-initialized per-hop
-  head predicts ``curve_terms`` curvature coefficients, read only in training.
+  projection predicts the hop's mean velocity ``h``.
 
 All of them read the active hop from one ``HopRef`` that ``forward(hop=...)``
 sets. With the adapters disabled (``adapters_disabled``) the network is the
 unmodified base model, so the same trunk serves as the teacher through
 ``SharedBaseTeacher``. Adapter state keeps one layout for every architecture
-(``lora_A.<hop>``, ``lora_B.<hop>``, ``fan_chead.heads.<hop>``), which is also
-the layout of the checkpoints released with the paper.
+(``lora_A.<hop>``, ``lora_B.<hop>``).
+
+The training read additionally predicts ``curve_terms`` curvature coefficients
+per hop. Their heads are no part of the network: sampling never reads them, so
+they are a root of their own (``PTDCurveHead``, with the state layout
+``heads.<output>.<hop>``) that ``init_curve_head`` creates and attaches to the
+output projections, and that the method optimizes and checkpoints next to the
+network, like the fake score of a distribution-matching method.
 """
 
 import contextlib
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import nn
 
 from fastgen.networks.lora_utils import LoRAMixin
+from fastgen.networks.module import FastGenModule
 from fastgen.networks.utils.final_linear import FinalLinearSpec, make_variant
 from fastgen.utils.basic_utils import nested_get, nested_set
-from fastgen.utils.tree_utils import per_modality
+from fastgen.utils.tree_utils import DICT_TYPES, per_modality
 import fastgen.utils.logging_utils as logger
 
 
@@ -144,47 +150,68 @@ class HopLoRALinear(nn.Module):
         return y + lora_b(lora_a(x.to(lora_a.weight.dtype))).to(y.dtype)
 
 
-class HopCurveHead(nn.Module):
-    """One zero-initialized linear head per hop, mapping the final features to the curvature coefficients.
-
-    With ``capture`` set, the head keeps its last input and output so that the method can build the
-    least-squares statistics of the curvature-head inner loop without another forward pass.
-    """
-
-    def __init__(self, base: nn.Linear, curve_terms: int, hop_ref: HopRef):
-        super().__init__()
-        self.hop_ref = hop_ref
-        self.capture = False
-        self.captured: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-        self.heads = nn.ModuleList(
-            nn.Linear(
-                base.in_features,
-                base.out_features * curve_terms,
-                bias=base.bias is not None,
-                dtype=base.weight.dtype,
-                device=base.weight.device,
-            )
-            for _ in range(hop_ref.num_hops)
-        )
-        if not base.weight.is_meta:
-            for head in self.heads:
-                nn.init.zeros_(head.weight)
-                if head.bias is not None:
-                    nn.init.zeros_(head.bias)
+class _CurveHeadLinear(nn.Linear):
+    """A linear head that takes its input in the dtype of its weight, or in a wider autocast dtype."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = self.heads[self.hop_ref.hop](x)
-        if self.capture:
-            self.captured = (x.detach(), y)
-        return y
+        # Read the dtype inside the head: under FSDP, a head that is a group of its own only holds its
+        # compute weight from its own forward hook on.
+        dtype = self.weight.dtype
+        if torch.is_autocast_enabled(x.device.type):
+            # Autocast runs the product in its dtype, so rounding the input below it would only lose
+            # precision, e.g. where a network runs its output projection under FP32 autocast.
+            dtype = torch.promote_types(dtype, torch.get_autocast_dtype(x.device.type))
+        return super().forward(x.to(dtype))
+
+
+class PTDCurveHead(FastGenModule):
+    """The curvature heads of a PTD student: per output projection and hop, one zero-initialized linear head
+    that maps the final features to the hop's curvature coefficients.
+
+    Only the training read uses them, so they are a root of their own next to the network, like the fake
+    score of a distribution-matching method: the method optimizes them with an optimizer of their own and
+    checkpoints them under their own name, and the network's state holds what sampling needs.
+    ``PTDMixin.init_curve_head`` creates them for a network and attaches them to its output projections.
+    """
+
+    # Name of the sole output projection of a unimodal network.
+    UNIMODAL = "output"
+
+    def __init__(self, features: Mapping[Optional[str], Tuple[int, int, bool]], num_hops: int):
+        """
+        Args:
+            features: ``(in_features, out_features, bias)`` of the heads of every output projection, by
+                modality; the sole key is ``None`` for a unimodal network.
+            num_hops: Number of hops; each has heads of its own.
+        """
+        super().__init__()
+        self.heads = nn.ModuleDict(
+            {
+                self.UNIMODAL if key is None else key: nn.ModuleList(
+                    _CurveHeadLinear(in_features, out_features, bias=bias) for _ in range(num_hops)
+                )
+                for key, (in_features, out_features, bias) in features.items()
+            }
+        )
+        for parameter in self.parameters():
+            nn.init.zeros_(parameter)
+
+    def hop_parameters(self, hop: int) -> List[nn.Parameter]:
+        """The parameters of the heads of ``hop``, over all output projections."""
+        return [parameter for heads in self.heads.values() for parameter in heads[hop].parameters()]
+
+    def forward(self, features: torch.Tensor, hop: int, key: Optional[str] = None) -> torch.Tensor:
+        """The curvature coefficients of ``hop`` from the final ``features`` of the output projection ``key``."""
+        return self.heads[self.UNIMODAL if key is None else key][hop](features)
 
 
 class PTDOutputProj(nn.Module):
     """Output projection of a PTD student.
 
     ``main`` is the frozen projection with a per-hop LoRA of full rank, i.e. an exact dense per-hop delta, and
-    predicts the mean velocity ``h`` of the hop. ``fan_chead`` predicts the curvature coefficients; the name
-    is the one in the released checkpoints. The head axis is inserted immediately before the channel axis, as
+    predicts the mean velocity ``h`` of the hop. The training read adds the curvature coefficients of the
+    attached ``curve_head``, which is held by reference and never registered: its parameters belong to
+    their own root (``PTDCurveHead``). The head axis is inserted immediately before the channel axis, as
     for PDD (``CHANNEL_LAYOUTS``), so the unpatchified channel axis of the training read is
     ``(curve_terms + 1, C)``: the coefficients, then ``h``.
     """
@@ -196,14 +223,22 @@ class PTDOutputProj(nn.Module):
         curve_terms: int,
         patch_factor: int,
         channel_layout: str,
+        key: Optional[str] = None,
     ):
         super().__init__()
         self.hop_ref = hop_ref
         self.curve_terms = curve_terms
         self.patch_factor = patch_factor
         self.channel_layout = channel_layout
+        # The modality of this projection in a multimodal network, which names its heads.
+        self.key = key
         self.main = HopLoRALinear(base, base.out_features, hop_ref)
-        self.fan_chead = HopCurveHead(base, curve_terms, hop_ref)
+        self.attach_curve_head(None)
+
+    def attach_curve_head(self, curve_head: Optional[PTDCurveHead]) -> None:
+        """Set the heads that the training read takes its curvature coefficients from."""
+        # Bypass Module registration: the heads' parameters must not become the network's.
+        object.__setattr__(self, "curve_head", curve_head)
 
     @property
     def weight(self) -> torch.Tensor:
@@ -240,13 +275,19 @@ class PTDOutputProj(nn.Module):
         ref = self.hop_ref
         if not (ref.enabled and ref.curve):
             return self.main(x)
+        if self.curve_head is None:
+            raise RuntimeError(
+                "The PTD training read needs the curvature heads; create them with the network's init_curve_head()."
+            )
         terms = self.curve_terms
+        mean_velocity = self.main(x)
+        coefficients = self.curve_head(x, ref.hop, self.key).to(mean_velocity.dtype)
         if self.channel_layout == "channel_major":
-            mean_velocity = self.main(x).unsqueeze(-2)
-            coefficients = self.fan_chead(x).unflatten(-1, (terms, -1))
+            mean_velocity = mean_velocity.unsqueeze(-2)
+            coefficients = coefficients.unflatten(-1, (terms, -1))
             return torch.cat([coefficients, mean_velocity], dim=-2).flatten(-2)
-        mean_velocity = self.main(x).unflatten(-1, (self.patch_factor, 1, -1))
-        coefficients = self.fan_chead(x).unflatten(-1, (self.patch_factor, terms, -1))
+        mean_velocity = mean_velocity.unflatten(-1, (self.patch_factor, 1, -1))
+        coefficients = coefficients.unflatten(-1, (self.patch_factor, terms, -1))
         return torch.cat([coefficients, mean_velocity], dim=-2).flatten(-3)
 
 
@@ -291,19 +332,17 @@ class PTDMixin(LoRAMixin):
     """Mixin that turns a rectified-flow ``FastGenNetwork`` into a PTD student.
 
     Combine with a base network via ``make_ptd``. The student has one hop expert per interval of its
-    default student grid. Only the adapters and the curvature heads train; the trunk stays the base model
-    and, with the adapters disabled, is the teacher.
+    default student grid. Only the adapters train; the trunk stays the base model and, with the adapters
+    disabled, is the teacher. The curvature heads of the training read live outside the network, see
+    ``init_curve_head``.
 
     The adapter policy is ``LoRAMixin``'s (trainability, adapter-only state, frozen base in
-    ``precision_model``), over the per-hop adapters and curvature heads, which exist from construction
-    and are plain modules instead of PEFT layers.
+    ``precision_model``), over the per-hop adapters, which exist from construction and are plain modules
+    instead of PEFT layers.
     """
 
     # Set by ``make_ptd``; may also be passed as ``ptd_spec=`` to ``__init__``.
     PTD_SPEC: Optional[PTDSpec] = None
-
-    # The per-hop LoRA pairs and the curvature heads (``PTDOutputProj.fan_chead``).
-    adapter_name_markers: Tuple[str, ...] = ("lora_", "fan_chead")
 
     def __init__(
         self,
@@ -313,7 +352,7 @@ class PTDMixin(LoRAMixin):
         ptd_spec: Optional[PTDSpec] = None,
         **kwargs,
     ):
-        """Build the base network, then add the per-hop adapters and output heads.
+        """Build the base network, then add the per-hop adapters and output projections.
 
         Args:
             lora_rank: Rank of the per-hop LoRA on every target layer.
@@ -364,7 +403,9 @@ class PTDMixin(LoRAMixin):
             if not isinstance(base, nn.Linear):
                 raise TypeError(f"PTD final layer at '{path}' must be nn.Linear, got {type(base).__name__}.")
             layout = spec.resolve(spec.channel_layout, key)
-            projection = PTDOutputProj(base, self._hop_ref, curve_terms, spec.patch_factor(self, key, base), layout)
+            projection = PTDOutputProj(
+                base, self._hop_ref, curve_terms, spec.patch_factor(self, key, base), layout, key=key
+            )
             nested_set(self, path, projection, separator=".")
         if not output_paths:
             raise ValueError(
@@ -385,6 +426,27 @@ class PTDMixin(LoRAMixin):
     def ptd_output_projections(self) -> Union[PTDOutputProj, Dict[str, PTDOutputProj]]:
         """The output projection(s), preserving the spec's unimodal or multimodal structure."""
         return per_modality(lambda path: nested_get(self, path, separator="."), self._ptd_output_paths)
+
+    def init_curve_head(self) -> PTDCurveHead:
+        """Create the curvature heads of the training read and attach them to the output projections.
+
+        The heads are a root of their own, outside this network's modules and state: the caller owns the
+        returned module and prepares, optimizes, and checkpoints it. Sampling needs no heads.
+        """
+        projections = self.ptd_output_projections
+        projections = dict(projections) if isinstance(projections, DICT_TYPES) else {None: projections}
+        features = {
+            key: (
+                projection.main.in_features,
+                projection.main.out_features * self.curve_terms,
+                projection.bias is not None,
+            )
+            for key, projection in projections.items()
+        }
+        curve_head = PTDCurveHead(features, self.ptd_hops)
+        for projection in projections.values():
+            projection.attach_curve_head(curve_head)
+        return curve_head
 
     @property
     def lora_enabled(self) -> bool:
@@ -416,7 +478,7 @@ class PTDMixin(LoRAMixin):
         ``curve=False`` returns the hop's mean velocity and converts it like a single-time prediction, so
         every ``fwd_pred_type`` applies. ``curve=True`` is the training read and returns, per modality,
         ``[batch, curve_terms + 1, C, ...]``: the curvature coefficients, then the mean velocity, as native
-        flows; it accepts no ``fwd_pred_type``. Neither read applies the base network's output conditioning,
+        flows; it accepts no ``fwd_pred_type`` and needs the heads of ``init_curve_head``. Neither read applies the base network's output conditioning,
         which is defined on single-time predictions: training and sampling carry the same unconstrained
         state, as in PDD. The base model inside ``adapters_disabled`` keeps it.
         """

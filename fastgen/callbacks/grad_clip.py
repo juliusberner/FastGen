@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from typing import TYPE_CHECKING, Optional
+from contextlib import ExitStack, contextmanager
+from itertools import chain
+from typing import TYPE_CHECKING, Optional, Sequence
 import wandb
 
 import torch
@@ -37,12 +38,16 @@ def cast_gradients_dtype(model, dtype=torch.float32, enabled=True):
 
 
 class GradClipCallback(Callback):
-    """Clip a top-level model; configure at most one clipping callback per optimizer."""
+    """Clip a top-level model; configure at most one clipping callback per optimizer.
+
+    ``model_key`` names the model, or several models that are clipped to one norm over all of their
+    gradients, like the parts of one network.
+    """
 
     def __init__(
         self,
         grad_norm: float | None = 1.0,
-        model_key: str = "net",
+        model_key: str | Sequence[str] = "net",
         posinf: float | None = None,
         neginf: float | None = None,
         precision_grad_clip: Optional[torch.dtype] = None,
@@ -91,28 +96,35 @@ class GradClipCallback(Callback):
         )
 
     def on_optimizer_step_begin(self, model: FastGenModel, iteration: int = 0) -> None:
-        # unscale the optimizer related to the `model_key`
+        model_keys = [self.model_key] if isinstance(self.model_key, str) else list(self.model_key)
+        label = "+".join(model_keys)
         optimizer_dict = model.optimizer_dict
-        if self.model_key not in optimizer_dict:
+        if any(key not in optimizer_dict for key in model_keys):
             # A disabled loss term (e.g. ``gan_loss_weight_gen=0``) builds no model or optimizer to clip.
             self._warn_missing_optimizer(optimizer_dict)
             return
 
-        optimizer = optimizer_dict[self.model_key]
-        if model.should_use_grad_scaler(optimizer):
-            model.grad_scaler.unscale_(optimizer)
+        # unscale the optimizers related to the `model_key`
+        for key in model_keys:
+            optimizer = optimizer_dict[key]
+            if model.should_use_grad_scaler(optimizer):
+                model.grad_scaler.unscale_(optimizer)
 
-        # select the module to clip (by default, we only perform gradient clips on model.net)
-        module = getattr(model, self.model_key)
+        # select the modules to clip (by default, we only perform gradient clips on model.net)
+        modules = [getattr(model, key) for key in model_keys]
 
         # set nan to num for each parameter
-        non_finite_grads_count, grad_dtype = self.nan_to_num(module)
-        logger.debug(f"Gradient dtype of {self.model_key}: {grad_dtype}")
+        non_finite_grads_count, grad_dtype = 0, None
+        for module in modules:
+            module_count, module_dtype = self.nan_to_num(module)
+            non_finite_grads_count += module_count
+            grad_dtype = module_dtype if grad_dtype is None else grad_dtype
+        logger.debug(f"Gradient dtype of {label}: {grad_dtype}")
         if non_finite_grads_count > 0:
             logger.info(
                 f"Number of parameters with non-finite gradients (of dtype {grad_dtype}): {non_finite_grads_count}"
             )
-        log_dict = {f"optimizer/non_finite_grads_count (model_key {self.model_key})": non_finite_grads_count}
+        log_dict = {f"optimizer/non_finite_grads_count (model_key {label})": non_finite_grads_count}
 
         if self.grad_norm is not None:
             # Cast all gradients to precision_grad_clip for numerical stability during clipping
@@ -126,13 +138,18 @@ class GradClipCallback(Callback):
             if iteration == 1 and cast_grads:
                 logger.info(f"Casting gradients from {grad_dtype} to {self.precision_grad_clip} before clipping.")
 
-            with cast_gradients_dtype(module, dtype=self.precision_grad_clip, enabled=cast_grads):
+            with ExitStack() as stack:
+                for module in modules:
+                    stack.enter_context(
+                        cast_gradients_dtype(module, dtype=self.precision_grad_clip, enabled=cast_grads)
+                    )
                 # Stock clip works for FSDP CPU-offload too because the default PG
                 # is mixed-backend (cuda:nccl,cpu:gloo) — DTensor's CPU all_reduce
                 # routes through gloo automatically.
-                total_norm = torch.nn.utils.clip_grad_norm_(module.parameters(), self.grad_norm)
+                parameters = chain.from_iterable(module.parameters() for module in modules)
+                total_norm = torch.nn.utils.clip_grad_norm_(parameters, self.grad_norm)
 
-            log_dict[f"optimizer/grad_norm (model_key {self.model_key})"] = total_norm.item()
+            log_dict[f"optimizer/grad_norm (model_key {label})"] = total_norm.item()
 
         if hasattr(self, "config"):
             # only wandb log when config exists

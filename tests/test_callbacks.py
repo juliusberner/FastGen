@@ -1042,6 +1042,33 @@ def test_grad_clip_skips_a_model_key_without_an_optimizer(monkeypatch):
     assert "'discriminator'" in warnings[0]
 
 
+def test_grad_clip_clips_one_norm_over_several_models():
+    from fastgen.callbacks.grad_clip import GradClipCallback
+
+    net, head = torch.nn.Linear(2, 2), torch.nn.Linear(2, 1)
+    model = SimpleNamespace(
+        net=net,
+        head=head,
+        optimizer_dict={"net": object(), "head": object()},
+        should_use_grad_scaler=lambda optimizer: False,
+    )
+    parameters = [*net.parameters(), *head.parameters()]
+    (3 * sum(p.sum() for p in net.parameters()) + 4 * sum(p.sum() for p in head.parameters())).backward()
+    unclipped = [p.grad.clone() for p in parameters]
+    total_norm = torch.cat([g.flatten() for g in unclipped]).norm()
+
+    GradClipCallback(grad_norm=0.5, model_key=["net", "head"]).on_optimizer_step_begin(model)
+    # One factor for every gradient, where a callback per model would bring each model to the norm.
+    for parameter, gradient in zip(parameters, unclipped):
+        torch.testing.assert_close(parameter.grad, gradient * 0.5 / total_norm, rtol=1e-5, atol=0)
+    assert torch.cat([p.grad.flatten() for p in net.parameters()]).norm() < 0.5
+
+    # Without an optimizer for one of them, nothing is clipped.
+    clipped = [p.grad.clone() for p in parameters]
+    GradClipCallback(grad_norm=0.1, model_key=["net", "missing"]).on_optimizer_step_begin(model)
+    assert all(torch.equal(p.grad, g) for p, g in zip(parameters, clipped))
+
+
 def _grad_clip_test_model(scaler_enabled=False):
     model = FastGenModel.__new__(FastGenModel)
     torch.nn.Module.__init__(model)

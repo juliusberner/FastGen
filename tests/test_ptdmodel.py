@@ -7,16 +7,17 @@ Two toy students cover both output layouts: a unimodal token network whose rows 
 audio-video network whose rows read ``(C,)`` on a composite schedule with a warped audio clock.
 """
 
+import copy
 import importlib
-import io
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from fastgen.callbacks.carry import CARRY_OUTPUT_KEY
-from fastgen.callbacks.inner_loop import InnerLoopCallback
-from fastgen.configs.methods.config_ptd import LossConfig, ModelConfig
+from fastgen.configs.config import BaseCheckpointerConfig
+from fastgen.configs.instantiate import LazyCall as L, instantiate
+from fastgen.configs.methods.config_ptd import LossConfig, ModelConfig, create_config
 from fastgen.methods.model import FastGenModel
 import fastgen.methods.trajectory_matching.ptd as ptd_module
 from fastgen.methods.trajectory_matching.ptd import PTDModel, curve_basis
@@ -26,18 +27,19 @@ from fastgen.networks.lora_utils import SharedBaseTeacher
 from fastgen.networks.network import FastGenNetwork
 from fastgen.networks.noise_schedule import CompositeNoiseSchedule, StudentGridConfig
 from fastgen.networks.utils.ptd_mixin import (
-    HopCurveHead,
     HopLoRALinear,
     HopRef,
+    PTDCurveHead,
     PTDMixin,
     PTDOutputProj,
     PTDSpec,
     _wrap_linears,
     make_ptd,
 )
+from fastgen.utils.checkpointer import Checkpointer
 from fastgen.utils.global_vars import set_temp_global_vars
 from fastgen.utils.guidance import GuidanceConfig
-from fastgen.utils.module import load_module_state_dict
+from fastgen.utils.module import load_module_state_dict, validate_module_roots
 from fastgen.utils.tensor import expand_like
 from fastgen.utils.tree_utils import per_modality, randn_like
 from tests.model_utils import _explicit_grid
@@ -118,12 +120,22 @@ _ToyAVPTD = make_ptd(
 
 
 def _randomize_adapters(net):
-    """Move every adapter and head off its initial value, so that the hops differ from the base and each other."""
+    """Attach curvature heads, and move every adapter and head off its initial value, so that the hops differ
+    from the base and each other."""
+    curve_head = net.init_curve_head()
     with torch.no_grad():
         for name, parameter in net.named_parameters():
             if net._is_adapter_tensor(name):
                 parameter.copy_(0.3 * torch.randn_like(parameter))
+        for parameter in curve_head.parameters():
+            parameter.copy_(0.3 * torch.randn_like(parameter))
     return net
+
+
+def _curve_head(net):
+    """The curvature heads attached to ``net``."""
+    projections = net.ptd_output_projections
+    return (next(iter(projections.values())) if isinstance(projections, dict) else projections).curve_head
 
 
 def _toy(kind="token", curve_terms=3, grid=GRID, **net_kwargs):
@@ -154,14 +166,17 @@ def _model(net, sample_type="ode", **loss_overrides):
         teacher=None,
         load_student_weights=True,
         pretrained_student_net_path=None,
+        inference=False,
     )
     model.net = net
+    model.curve_head = _curve_head(net)
     model.teacher = SharedBaseTeacher(net)
+    model.use_ema = []
     model.precision = torch.float32
     model.precision_amp_infer = None
     model.device = torch.device("cpu")
     model.input_shape = per_modality(lambda x: list(x.shape[1:]), _state("token" if isinstance(net, _ToyPTD) else "av"))
-    model._inner_statistics, model._inner_moments, model._march_logged = {}, {}, False
+    model._inner_hops, model._march_logged = set(), False
     return model
 
 
@@ -208,17 +223,34 @@ def test_hop_lora_starts_as_the_base_layer_and_routes_by_hop():
     assert torch.equal(layer(x), base(x))
 
 
-def test_only_the_active_hop_is_part_of_a_forward():
+def test_only_the_active_hop_is_part_of_a_forward(monkeypatch):
     ref = HopRef(2)
     base = torch.nn.Linear(4, 3)
     layer = HopLoRALinear(base, rank=2, hop_ref=ref)
-    head = HopCurveHead(base, curve_terms=2, hop_ref=ref)
+    head = PTDCurveHead({None: (4, 6, True)}, num_hops=2)
+    assert not any(parameter.any() for parameter in head.parameters())
     x = torch.randn(5, 4)
-    (layer(x).sum() + head(x).sum()).backward()
+    (layer(x).sum() + head(x, ref.hop).sum()).backward()
 
-    assert layer.lora_B[0].weight.grad is not None and head.heads[0].weight.grad.abs().sum() > 0
-    for idle in (layer.lora_A[1].weight, layer.lora_B[1].weight, head.heads[1].weight, head.heads[1].bias):
+    heads = head.heads[PTDCurveHead.UNIMODAL]
+    assert layer.lora_B[0].weight.grad is not None and heads[0].weight.grad.abs().sum() > 0
+    for idle in (layer.lora_A[1].weight, layer.lora_B[1].weight, heads[1].weight, heads[1].bias):
         assert idle.grad is None
+    assert [id(parameter) for parameter in head.hop_parameters(1)] == [id(heads[1].weight), id(heads[1].bias)]
+
+    # A head takes its input in the dtype that its weight has once its own forward hooks have run: FSDP
+    # materializes the compute weight of a head that is a group of its own only then.
+    heads[0].register_forward_pre_hook(lambda module, args: module.to(torch.float64) and None)
+    assert head(x, 0).dtype == torch.float64
+
+    # Autocast runs the head in its dtype: an input that is at least as wide is not rounded to the weight's.
+    received = []
+    monkeypatch.setattr(torch.nn.Linear, "forward", lambda self, features: received.append(features.dtype))
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda device_type: True)
+    for autocast_dtype, expected in ((torch.float64, torch.float64), (torch.bfloat16, torch.float32)):
+        monkeypatch.setattr(torch, "get_autocast_dtype", lambda device_type: autocast_dtype)
+        heads[1](x.double())
+        assert received.pop() == expected
 
 
 @pytest.mark.parametrize(("channel_layout", "patch_factor"), [("patch_major", 2), ("channel_major", 1)])
@@ -227,18 +259,24 @@ def test_output_projection_training_read_orders_coefficients_then_mean_velocity(
     base = torch.nn.Linear(4, patch_factor * channels)
     ref = HopRef(2)
     projection = PTDOutputProj(base, ref, terms, patch_factor, channel_layout)
-    with torch.no_grad():
-        for head in projection.fan_chead.heads:
-            head.weight.normal_()
-            head.bias.normal_()
     x = torch.randn(5, 4)
     ref.hop = 1
     mean_velocity = projection(x)
     assert torch.equal(mean_velocity, base(x))
 
+    # The training read needs the curvature heads, which stay outside the projection's modules and state.
     ref.curve = True
+    with pytest.raises(RuntimeError, match="init_curve_head"):
+        projection(x)
+    curve_head = PTDCurveHead({None: (4, patch_factor * channels * terms, True)}, num_hops=2)
+    projection.attach_curve_head(curve_head)
+    with torch.no_grad():
+        for parameter in curve_head.parameters():
+            parameter.normal_()
+    assert not any(module is curve_head for module in projection.modules())
+    assert not any("curve_head" in name or "heads" in name for name in projection.state_dict())
     rows = projection(x)
-    coefficients = projection.fan_chead.heads[1](x)
+    coefficients = curve_head.heads[PTDCurveHead.UNIMODAL][1](x)
     if channel_layout == "patch_major":
         fields = rows.unflatten(-1, (patch_factor, terms + 1, channels))
         assert torch.equal(fields[:, :, terms], mean_velocity.unflatten(-1, (patch_factor, channels)))
@@ -258,13 +296,22 @@ def test_output_projection_training_read_orders_coefficients_then_mean_velocity(
 
 
 @pytest.mark.parametrize("kind", ["token", "av"])
-def test_make_ptd_trains_only_adapters_and_heads(kind):
+def test_make_ptd_trains_only_adapters_and_keeps_the_curvature_heads_outside(kind):
     net = _toy(kind)
     assert isinstance(net, PTDMixin) and net.ptd_hops == len(GRID) - 1 and net.curve_terms == 3
     assert isinstance(net.blocks[0]["mix"], HopLoRALinear)
     trainable = {name for name, parameter in net.named_parameters() if parameter.requires_grad}
     assert trainable and trainable == set(net.adapter_state_dict())
-    assert all("lora_" in name or "fan_chead" in name for name in trainable)
+    assert all("lora_" in name for name in trainable)
+
+    # The curvature heads are a root of their own: no module or tensor of the network.
+    curve_head = _curve_head(net)
+    validate_module_roots({"net": net, "curve_head": curve_head})
+    outputs = ("video", "audio") if kind == "av" else (PTDCurveHead.UNIMODAL,)
+    names = {f"heads.{output}.{hop}.{field}" for output in outputs for hop in range(3) for field in ("weight", "bias")}
+    assert set(curve_head.state_dict()) == names
+    rows = (PATCH if kind == "token" else 1) * 2 * net.curve_terms
+    assert all(heads[0].weight.shape == (rows, 5) for heads in curve_head.heads.values())
 
     net.requires_grad_(False)
     assert not any(parameter.requires_grad for parameter in net.parameters())
@@ -319,7 +366,8 @@ def test_the_number_of_experts_ignores_the_process_wide_step_override():
     with set_temp_global_vars({"STUDENT_STEPS": 2}):
         net = _ToyPTD(student_grid_cfg=StudentGridConfig(steps=3), lora_rank=2, curve_terms=2)
         assert net.noise_scheduler.default_student_steps == 2
-    assert net.ptd_hops == 3 == len(net.blocks[0]["mix"].lora_A) == len(net.proj_out.fan_chead.heads)
+    heads = net.init_curve_head().heads[PTDCurveHead.UNIMODAL]
+    assert net.ptd_hops == 3 == len(net.blocks[0]["mix"].lora_A) == len(heads)
 
 
 def test_teacher_reads_leave_the_routing_of_the_student_forward_in_place():
@@ -348,6 +396,13 @@ def test_forward_validates_hop_and_returns_coefficients_then_mean_velocity():
     # Single-time predictions support every prediction type.
     x0 = net(x, t, hop=2, fwd_pred_type="x0")
     torch.testing.assert_close(x0, net.noise_scheduler.flow_to_x0(x, read[:, net.curve_terms], t))
+
+    # A network without curvature heads samples, and only its training read needs them.
+    bare = _ToyPTD(student_grid_cfg=_explicit_grid(GRID), lora_rank=2, curve_terms=3)
+    bare.load_state_dict(net.state_dict())
+    assert torch.equal(bare(x, t, hop=2), net(x, t, hop=2))
+    with pytest.raises(RuntimeError, match="init_curve_head"):
+        bare(x, t, hop=2, curve=True)
 
 
 def test_hop_forward_never_applies_output_conditioning():
@@ -508,7 +563,7 @@ def test_loss_is_the_two_read_least_squares_with_routed_gradients(kind):
     torch.testing.assert_close(loss_map["total_loss"], plain)
 
     # The coefficients learn from the deviation equation alone, unlike under the plain least squares.
-    head = (net.proj_out if kind == "token" else net.audio_proj_out).fan_chead.heads[hop].weight
+    head = model.curve_head.heads[PTDCurveHead.UNIMODAL if kind == "token" else "audio"][hop].weight
     (routed,) = torch.autograd.grad(deviation_only, head, retain_graph=True)
     (unrouted,) = torch.autograd.grad(plain, head)
     torch.testing.assert_close(head.grad, routed)
@@ -555,7 +610,7 @@ def test_last_hop_regresses_the_teacher_march(kind):
     grid = net.noise_scheduler.student_grid(net.ptd_hops)
 
     loss_map, _, next_state = model._compute_loss(state, hop, grid, None, None)
-    assert next_state is None and len(reads) == 3 and not model._inner_statistics
+    assert next_state is None and len(reads) == 3 and not model._inner_hops
     torch.testing.assert_close(torch.stack([t[0] for t, _ in reads]), model._march_nodes(grid[hop], grid[hop + 1])[:-1])
 
     # The march ends on the teacher's clean prediction at its last node.
@@ -768,169 +823,234 @@ def test_sampling_takes_one_step_per_expert_and_rejects_other_step_counts():
 
 
 # ---------------------------------------------------------------------------
-# Curvature-head inner loop
+# Optimization
 # ---------------------------------------------------------------------------
 
-
-@pytest.mark.parametrize(("kind", "bias"), [("token", True), ("av", True), ("token", False)])
-def test_inner_loop_takes_adam_steps_on_the_deviation_equation(kind, bias):
-    inner_steps, inner_lr = 3, 1e-2
-    net = _toy(kind) if bias else _toy(kind, bias=False)
-    model = _model(net, inner_steps=inner_steps, inner_lr=inner_lr, modality_lossnorm=False)
-    reads = _record_reads(model)
-    state, hop = _state(kind), 1
-    grid = net.noise_scheduler.student_grid(net.ptd_hops)
-    t_start, hop_length = grid[hop].expand(2), grid[hop + 1] - grid[hop]
-    projections = model._output_projections()
-    heads = {key: projection.fan_chead.heads[hop] for key, projection in projections.items()}
-    assert all((head.bias is not None) == bias for head in heads.values())
-    initial = {key: [parameter.detach().clone() for parameter in head.parameters()] for key, head in heads.items()}
-
-    # Two accumulation rounds on the same hop.
-    for _ in range(2):
-        model._compute_loss(state, hop, grid, None, None)
-    assert set(model._inner_statistics) == {(hop, key) for key in projections}
-    assert all(len(rounds) == 2 for rounds in model._inner_statistics.values())
-    assert all(head.captured is None and not head.capture for head in (p.fan_chead for p in projections.values()))
-    model._inner_loop_step(iteration=1)
-    assert not model._inner_statistics
-    updated = {key: [parameter.detach().clone() for parameter in head.parameters()] for key, head in heads.items()}
-
-    # Reference: Adam on the summed squared deviation residual per token, through the network itself.
-    with torch.no_grad():
-        for key, head in heads.items():
-            for parameter, value in zip(head.parameters(), initial[key]):
-                parameter.copy_(value)
-    rounds = [reads[:2], reads[2:]]
-    parameters = [parameter for head in heads.values() for parameter in head.parameters()]
-    optimizer = torch.optim.Adam(parameters, lr=inner_lr, betas=(0.9, 0.99), eps=1e-8)
-    for _ in range(inner_steps):
-        optimizer.zero_grad()
-        prediction = net(state, t_start, hop=hop, curve=True)
-        loss = 0.0
-        for key in projections:
-            coefficients = (prediction if key is None else prediction[key])[:, : net.curve_terms]
-            tokens = coefficients[:, 0, 0].numel() // (PATCH if kind == "token" else 1)
-            for pair in rounds:
-                slopes = [curve_basis((t - t_start) / hop_length, hop_length, net.curve_terms)[1] for t, _ in pair]
-                flows = [flow if key is None else flow[key] for _, flow in pair]
-                mean_slopes, mean_flow = 0.5 * (slopes[0] + slopes[1]), 0.5 * (flows[0] + flows[1])
-                for read_slopes, flow in zip(slopes, flows):
-                    weights = (read_slopes - mean_slopes).float()
-                    weights = weights.view(*weights.shape, *([1] * (coefficients.dim() - 2)))
-                    residual = (weights * coefficients).sum(1) - (flow - mean_flow)
-                    loss = loss + residual.pow(2).sum() / (2 * tokens)
-        loss.backward()
-        optimizer.step()
-
-    for key, head in heads.items():
-        assert not torch.allclose(updated[key][0], initial[key][0])
-        for value, parameter in zip(updated[key], head.parameters()):
-            torch.testing.assert_close(value, parameter.detach(), rtol=1e-3, atol=1e-5)
-
-    # The moments persist, so a later visit continues the same Adam run.
-    assert all(state["t"] == inner_steps for state in model._inner_moments.values())
+LR, BETAS = 1e-2, (0.9, 0.99)
 
 
-def _with_optimizer(model, lr=1e-2):
-    """Give the harness the optimizer, scheduler and scaler that ``optimizers_schedulers_step`` drives."""
-    parameters = [parameter for parameter in model.net.parameters() if parameter.requires_grad]
-    model.net_optimizer = torch.optim.Adam(parameters, lr=lr, betas=(0.9, 0.99))
-    model.net_lr_scheduler = torch.optim.lr_scheduler.LambdaLR(model.net_optimizer, lambda step: 1.0)
+def _with_optimizers(model):
+    """Give the harness the optimizers, schedulers and scaler that ``optimizers_schedulers_step`` drives."""
+    net_parameters = [parameter for parameter in model.net.parameters() if parameter.requires_grad]
+    for name, parameters in (("net", net_parameters), ("curve_head", list(model.curve_head.parameters()))):
+        optimizer = torch.optim.Adam(parameters, lr=LR, betas=BETAS)
+        setattr(model, f"{name}_optimizer", optimizer)
+        setattr(model, f"{name}_lr_scheduler", torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0))
+    model._curve_head_hop_parameters = [model.curve_head.hop_parameters(hop) for hop in range(model.net.ptd_hops)]
     model.grad_scaler = torch.amp.GradScaler(enabled=False)
-    return parameters
+    return net_parameters + list(model.curve_head.parameters())
 
 
 def test_idle_hops_take_the_optimizer_step_with_a_zero_gradient():
     net = _toy()
     model = _model(net, inner_steps=0)
-    parameters = _with_optimizer(model)
+    parameters = _with_optimizers(model)
     grid = net.noise_scheduler.student_grid(net.ptd_hops)
     layer = net.blocks[0]["mix"]
+    heads = model.curve_head.heads[PTDCurveHead.UNIMODAL]
 
     # The first hop is trained; the experts of the other hops have no gradient until the optimizer step.
     model._compute_loss(_state(), 0, grid, None, None)[0]["total_loss"].backward()
-    assert layer.lora_B[0].weight.grad.any()
-    assert all(pair[hop].weight.grad is None for hop in (1, 2) for pair in (layer.lora_A, layer.lora_B))
+    assert layer.lora_B[0].weight.grad.any() and heads[0].weight.grad.any()
+    assert all(pair[hop].weight.grad is None for hop in (1, 2) for pair in (layer.lora_A, layer.lora_B, heads))
     model.optimizers_schedulers_step(1)
     assert all(parameter.grad is not None for parameter in parameters)
-    assert not layer.lora_B[1].weight.grad.any() and not net.proj_out.fan_chead.heads[2].weight.grad.any()
+    assert not layer.lora_B[1].weight.grad.any() and not heads[2].weight.grad.any()
 
     # With its zero gradient, the first expert keeps moving on its momentum while the second hop is trained.
-    model.net_optimizer.zero_grad(set_to_none=True)
-    before = layer.lora_B[0].weight.detach().clone()
+    model.optimizers_zero_grad(2)
+    before = layer.lora_B[0].weight.detach().clone(), heads[0].weight.detach().clone()
     model._compute_loss(_state(), 1, grid, None, None)[0]["total_loss"].backward()
-    assert layer.lora_B[0].weight.grad is None
+    assert layer.lora_B[0].weight.grad is None and heads[0].weight.grad is None
     model.optimizers_schedulers_step(2)
-    assert not layer.lora_B[0].weight.grad.any()
-    assert not torch.equal(layer.lora_B[0].weight, before)
+    assert not layer.lora_B[0].weight.grad.any() and not heads[0].weight.grad.any()
+    assert not torch.equal(layer.lora_B[0].weight, before[0]) and not torch.equal(heads[0].weight, before[1])
 
     # The gradients of a trained hop are left as they are.
-    model.net_optimizer.zero_grad(set_to_none=True)
+    model.optimizers_zero_grad(3)
     model._compute_loss(_state(), 2, grid, None, None)[0]["total_loss"].backward()
     trained = layer.lora_B[2].weight.grad.clone()
     model.optimizers_schedulers_step(3)
     assert trained.any() and torch.equal(layer.lora_B[2].weight.grad, trained)
 
 
-def test_inner_loop_runs_after_the_optimizer_step_and_never_in_validation(monkeypatch):
+@pytest.mark.parametrize("kind", ["token", "av"])
+def test_inner_steps_are_additional_optimizer_steps_of_the_trained_heads(kind):
+    inner_steps, hop = 3, 1
+    net = _toy(kind)
+    model = _model(net, inner_steps=inner_steps)
+    _with_optimizers(model)
+    grid = net.noise_scheduler.student_grid(net.ptd_hops)
+    named = {**{f"net.{name}": p for name, p in net.named_parameters() if p.requires_grad}}
+    named.update({f"curve_head.{name}": p for name, p in model.curve_head.named_parameters()})
+    before = {name: parameter.detach().clone() for name, parameter in named.items()}
+
+    # Two accumulation rounds on one hop.
+    for _ in range(2):
+        (model._compute_loss(_state(kind), hop, grid, None, None)[0]["total_loss"] / 2).backward()
+    assert model._inner_hops == {hop}
+    gradients = {name: parameter.grad.clone() for name, parameter in named.items() if parameter.grad is not None}
+    trained = {name for name in named if name.startswith("curve_head.") and f".{hop}." in name}
+    assert trained and trained <= set(gradients) and len(trained) == (4 if kind == "av" else 2)
+    model.optimizers_schedulers_step(1)
+    assert not model._inner_hops
+
+    def adam(name, steps):
+        """Adam steps on the gradient of the iteration, from the value before it."""
+        reference = torch.nn.Parameter(before[name].clone())
+        optimizer = torch.optim.Adam([reference], lr=LR, betas=BETAS)
+        reference.grad = gradients[name].clone()
+        for _ in range(steps):
+            optimizer.step()
+        return reference.detach()
+
+    # The heads of the trained hop take 1 + inner_steps steps; every other trained parameter takes one, and
+    # the experts of the other hops, which have no momentum yet, stay.
+    for name, parameter in named.items():
+        if name in trained:
+            torch.testing.assert_close(parameter.detach(), adam(name, 1 + inner_steps))
+            assert not torch.allclose(parameter.detach(), adam(name, 1))
+            assert torch.equal(parameter.grad, gradients[name])
+        elif name in gradients:
+            torch.testing.assert_close(parameter.detach(), adam(name, 1))
+        else:
+            assert torch.equal(parameter.detach(), before[name]) and not parameter.grad.any()
+    steps = {
+        f"curve_head.{name}": int(model.curve_head_optimizer.state[parameter]["step"])
+        for name, parameter in model.curve_head.named_parameters()
+    }
+    assert steps == {name: 1 + inner_steps if name in trained else 1 for name in steps}
+    assert all(int(state["step"]) == 1 for state in model.net_optimizer.state.values())
+
+
+def test_inner_steps_precede_the_optimizer_step_and_skip_validation_and_the_march(monkeypatch):
     net = _toy()
-    model = _model(net, inner_steps=1)
+    model = _model(net, inner_steps=1, march_steps=2)
     grid = net.noise_scheduler.student_grid(net.ptd_hops)
     with torch.no_grad():
         model._compute_loss(_state(), 0, grid, None, None)
-    assert not model._inner_statistics
+    # The marched hop has no curvature target.
+    model._compute_loss(_state(), net.ptd_hops - 1, grid, None, None)
+    assert not model._inner_hops
 
     calls = []
     monkeypatch.setattr(
         "fastgen.methods.model.FastGenModel.optimizers_schedulers_step", lambda self, iteration: calls.append("step")
     )
-    monkeypatch.setattr(PTDModel, "_inner_loop_step", lambda self, iteration: calls.append("inner"))
+    monkeypatch.setattr(PTDModel, "_repeat_curve_head_step", lambda self, hops: calls.append(("repeat", set(hops))))
     monkeypatch.setattr(PTDModel, "get_optimizers", lambda self, iteration: [])
     model.optimizers_schedulers_step(1)
     assert calls == ["step"]
     model._compute_loss(_state(), 0, grid, None, None)
     model.optimizers_schedulers_step(2)
-    assert calls == ["step", "step", "inner"]
+    assert calls == ["step", ("repeat", {0}), "step"]
+    model.optimizers_schedulers_step(3)
+    assert calls[3:] == ["step"]
 
 
-def test_inner_loop_moments_survive_a_checkpoint():
-    """A resumed run continues the inner loop's Adam; without its moments it restarts with larger steps."""
-    hop = 1
+def _built_model(inner_steps=2, **model_overrides):
+    """A ``PTDModel`` built from its config on the toy network and prepared for training, as the trainer does."""
+    config = create_config().model
+    config.net = L(_ToyPTD)(lora_rank=2, curve_terms=3)
+    config.student_grid_cfg = _explicit_grid(GRID)
+    config.device = "cpu"
+    config.pretrained_model_path = None
+    config.input_shape = [2, 3 * PATCH]
+    config.loss_config.inner_steps = inner_steps
+    config.loss_config.march_steps = 2
+    config.net_optimizer.lr = LR
+    config.net_optimizer.betas = BETAS
+    config.net_optimizer.weight_decay = 0.0
+    config.net_scheduler.warm_up_steps = [0]
+    for name, value in model_overrides.items():
+        setattr(config, name, value)
+    torch.manual_seed(0)
+    model = PTDModel(config)
+    model.on_train_begin()
+    model.init_optimizers()
+    return model
 
-    def visit(model, net, seed):
-        torch.manual_seed(seed)
-        model._compute_loss(_state("token"), hop, net.noise_scheduler.student_grid(net.ptd_hops), None, None)
-        model._inner_loop_step(iteration=1)
-        return model._output_projections()[None].fan_chead.heads[hop].weight.detach().clone()
 
-    def resume(weights):
-        net = _toy("token")
-        net.load_state_dict(weights)
-        return net, _model(net, inner_steps=2, inner_lr=1e-2, modality_lossnorm=False)
+def _train(model, iterations, start=0, carried=None):
+    """Run the trainer's step: backward, the joint clip, the optimizer step, and the carry to the next hop."""
+    clip = instantiate(create_config().trainer.callbacks.grad_clip)
+    data = {"idx": [0, 1], "condition": torch.zeros(2, 1)}
+    for iteration in range(start + 1, start + iterations + 1):
+        torch.manual_seed(iteration)
+        loss_map, outputs = model.single_train_step(dict(data) if carried is None else {**data, **carried}, iteration)
+        loss_map["total_loss"].backward()
+        clip.on_optimizer_step_begin(model, iteration)
+        model.optimizers_schedulers_step(iteration)
+        model.optimizers_zero_grad(iteration)
+        carried = outputs[CARRY_OUTPUT_KEY]
+    return carried
 
-    net = _toy("token")
-    model = _model(net, inner_steps=2, inner_lr=1e-2, modality_lossnorm=False)
-    for seed in (1, 2, 3):
-        at_save = visit(model, net, seed)
-    weights = {name: value.detach().clone() for name, value in net.state_dict().items()}
 
-    # The callback moves the moments through its own state and a weights-only file, as a checkpoint does.
-    saver, loader = InnerLoopCallback(), InnerLoopCallback()
-    saver.on_save_checkpoint_start(model)
-    buffer = io.BytesIO()
-    torch.save(saver.state_dict(), buffer)
-    buffer.seek(0)
-    loader.load_state_dict(torch.load(buffer, weights_only=True))
-    continued = visit(model, net, 4)
+def test_curvature_heads_are_a_model_root_that_trains_and_resumes(tmp_path):
+    model = _built_model()
+    assert isinstance(model.curve_head, PTDCurveHead) and _curve_head(model.net) is model.curve_head
+    assert list(model.model_dict) == ["net", "curve_head"] and set(model.module_dict) == {"net", "curve_head"}
+    assert set(model.optimizer_dict) == set(model.scheduler_dict) == {"net", "curve_head"}
+    assert model.curve_head.training and all(p.requires_grad for p in model.curve_head.parameters())
+    # The heads follow the network's optimizer and scheduler unless they are given their own.
+    assert model.curve_head_optimizer.defaults == model.net_optimizer.defaults
+    assert len(model.curve_head_optimizer.param_groups[0]["params"]) == 2 * model.net.ptd_hops
+    own = copy.deepcopy(create_config().model.net_optimizer)
+    own.lr = 3e-3
+    assert _built_model(curve_head_optimizer=own).curve_head_optimizer.defaults["lr"] == 3e-3
 
-    resumed_net, resumed = resume(weights)
-    loader.on_load_checkpoint_end(resumed)
-    assert set(resumed._inner_moments) == {(hop, None)} and resumed._inner_moments[(hop, None)]["t"] == 6
-    torch.testing.assert_close(visit(resumed, resumed_net, 4), continued)
+    # Six iterations visit every hop twice; the heads of the hops with a curvature target move.
+    carried = _train(model, 6)
+    heads = model.curve_head.heads[PTDCurveHead.UNIMODAL]
+    assert heads[0].weight.any() and heads[1].weight.any() and not heads[2].weight.any()
+    steps = [int(model.curve_head_optimizer.state[head.weight]["step"]) for head in heads]
+    assert steps == [6 + 2 * 2, 6 + 2 * 2, 6]
 
-    restarted_net, restarted = resume(weights)
-    assert (visit(restarted, restarted_net, 4) - at_save).norm() > (continued - at_save).norm()
+    # A checkpoint holds the heads next to the network, with their optimizer, and none of them in the network.
+    checkpointer = Checkpointer(BaseCheckpointerConfig(save_dir=str(tmp_path)))
+    path = checkpointer.save(
+        model.model_dict,
+        optimizer_dict=model.optimizer_dict,
+        scheduler_dict=model.scheduler_dict,
+        grad_scaler=model.grad_scaler,
+        iteration=6,
+    )
+    state = torch.load(path, weights_only=False)
+    assert set(state["model"]) == set(state["optimizer"]) == {"net", "curve_head"}
+    assert set(state["model"]["curve_head"]) == set(model.curve_head.state_dict())
+    assert not any("heads" in name for name in state["model"]["net"])
+
+    # Sampling needs no heads: the network's state loads into a network without them.
+    sampler = _ToyPTD(student_grid_cfg=_explicit_grid(GRID), lora_rank=2, curve_terms=3)
+    sampler.load_state_dict(state["model"]["net"])
+    noise = _state()
+    torch.manual_seed(5)
+    expected = model.generator_fn(model.net, noise)
+    torch.manual_seed(5)
+    assert torch.equal(model.generator_fn(sampler, noise), expected)
+
+    # A resumed run continues the heads and their optimizer: it ends where the uninterrupted run ends.
+    resumed = _built_model()
+    iteration = checkpointer.load(
+        resumed.model_dict,
+        optimizer_dict=resumed.optimizer_dict,
+        scheduler_dict=resumed.scheduler_dict,
+        grad_scaler=resumed.grad_scaler,
+        path=path,
+    )
+    assert iteration == 6
+    _train(model, 3, start=6, carried=carried)
+    _train(resumed, 3, start=6, carried=copy.deepcopy(carried))
+    for name in ("net", "curve_head"):
+        continued, restored = model.model_dict[name].state_dict(), resumed.model_dict[name].state_dict()
+        assert continued.keys() == restored.keys()
+        assert all(torch.equal(continued[key], restored[key]) for key in continued)
+
+
+def test_inner_steps_reject_loss_scaling():
+    with pytest.raises(NotImplementedError, match="inner_steps"):
+        _built_model(inner_steps=1, precision_amp="float16", grad_scaler_enabled=True)
+    assert _built_model(inner_steps=0, precision_amp="float16", grad_scaler_enabled=True).grad_scaler.is_enabled()
 
 
 # ---------------------------------------------------------------------------
@@ -942,9 +1062,17 @@ def test_build_model_requires_a_ptd_network_and_uses_its_base_as_the_teacher(mon
     monkeypatch.setattr(FastGenModel, "build_model", lambda self: None)
     monkeypatch.setattr(FastGenModel, "load_student_weights_and_ema", lambda self: None)
     model = _model(_toy())
-    del model.teacher
+    del model.teacher, model.curve_head
     model.build_model()
     assert isinstance(model.teacher, SharedBaseTeacher) and model.teacher.base_net is model.net
+    # Training reads the curvature heads, which the method owns; sampling builds none.
+    assert isinstance(model.curve_head, PTDCurveHead) and _curve_head(model.net) is model.curve_head
+    assert list(model.model_dict) == ["net", "curve_head"]
+    del model.curve_head
+    model.config.inference = True
+    model.build_model()
+    assert not hasattr(model, "curve_head") and list(model.model_dict) == ["net"]
+    model.config.inference = False
 
     # A student checkpoint would replace the trunk that is the teacher.
     model.config.pretrained_student_net_path = "student.pth"
@@ -961,6 +1089,10 @@ def test_ptd_method_config_defaults_to_the_unified_recipe():
     config = ModelConfig()
     assert config.student_sample_type == "sde"
     assert config.loss_config.march_last_hop and config.loss_config.inner_steps == 0
+    assert config.curve_head_optimizer is None and config.curve_head_scheduler is None
+    callbacks = create_config().trainer.callbacks
+    # One clip norm over the adapters and the curvature heads.
+    assert list(callbacks.grad_clip.model_key) == ["net", "curve_head"] and "carry" in callbacks
 
     for field, value, message in (
         ("march_steps", 0, "march_steps"),
@@ -971,11 +1103,6 @@ def test_ptd_method_config_defaults_to_the_unified_recipe():
         setattr(config.loss_config, field, value)
         with pytest.raises(ValueError, match=message):
             PTDModel(config)
-
-    config = ModelConfig()
-    config.loss_config.inner_steps, config.loss_config.inner_lr = 1, 0.0
-    with pytest.raises(ValueError, match="inner_lr"):
-        PTDModel(config)
 
     config = ModelConfig()
     config.student_sample_type = "ddpm"
@@ -1009,6 +1136,9 @@ def test_checked_in_ptd_recipes_share_one_recipe(
     assert model.net_optimizer.lr == 1e-4 and tuple(model.net_optimizer.betas) == (0.9, 0.99)
     assert (model.precision, model.precision_model, model.precision_opt) == ("float32", "bfloat16", "float32")
     assert "carry" in config.trainer.callbacks and "ema" not in config.trainer.callbacks
-    assert "inner_loop" in config.trainer.callbacks
+    # The curvature heads follow the network's optimizer and share its clip norm.
+    assert model.curve_head_optimizer is None and model.curve_head_scheduler is None
+    assert list(config.trainer.callbacks.grad_clip.model_key) == ["net", "curve_head"]
+    assert config.trainer.callbacks.grad_clip.grad_norm == 1
     assert config.trainer.max_iter == max_iter and config.trainer.save_ckpt_iter == save_ckpt_iter
     assert config.trainer.fsdp

@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+from typing import Optional
+
 import attrs
 from omegaconf import DictConfig
 
 from fastgen.callbacks.carry import CarryCallback
-from fastgen.callbacks.inner_loop import InnerLoopCallback
 from fastgen.configs.instantiate import LazyCall as L
 from fastgen.configs.config import (
     BaseModelConfig,
@@ -28,12 +29,9 @@ class LossConfig:
     march_steps: int = 8
     # exponential time shift under which the march nodes are uniform; None spaces them uniformly in time
     march_shift: float | None = None
-    # Adam steps on the trained hop's curvature head after every optimizer step, on the deviation
-    # equation of the whole batch; 0 disables the inner loop. Its statistics need IEEE float32 matmuls
-    # (trainer.tf32_matmul=False, the default).
+    # additional optimizer steps of the curvature heads of the trained hop in every iteration, on the same
+    # gradient: these heads take 1 + inner_steps steps per visit
     inner_steps: int = 0
-    # learning rate of the inner loop
-    inner_lr: float = 1e-4
     # multimodal networks: divide each modality's loss by its own detached value
     modality_lossnorm: bool = True
 
@@ -43,6 +41,10 @@ class ModelConfig(BaseModelConfig):
     # Hop transition in training and sampling: "ode" takes the Euler step; "sde" keeps the clean end of
     # the hop's chord and draws the noise of the next node afresh, at every transition but the last.
     student_sample_type: str = "sde"
+    # Optimizer and scheduler of the curvature heads, the model root "curve_head" next to the network;
+    # None follows net_optimizer and net_scheduler.
+    curve_head_optimizer: Optional[DictConfig] = None
+    curve_head_scheduler: Optional[DictConfig] = None
     # config for losses
     loss_config: LossConfig = attrs.field(factory=LossConfig)
 
@@ -63,10 +65,10 @@ def create_config():
             **BASE_CALLBACKS,
         }
     )
+    # One clip norm over the network's adapters and the curvature heads, which train on one loss.
+    config.trainer.callbacks.grad_clip.model_key = ["net", "curve_head"]
     # PTD rollouts are lockstep: the end of a hop is the next iteration's input.
     config.trainer.callbacks.carry = L(CarryCallback)()
-    # The Adam moments of the curvature-head inner loop travel with the checkpoint.
-    config.trainer.callbacks.inner_loop = L(InnerLoopCallback)()
     config.trainer.tf32_conv = False
     config.trainer.fp16_reduced_precision_reduction = False
 
