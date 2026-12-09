@@ -200,7 +200,7 @@ to the next one with [`CarryCallback`](../../callbacks/carry.py).
 
 **Key Parameters:**
 
-- `student_grid_cfg`: The hops. `steps` is both the number of experts and the default NFE; the `STUDENT_STEPS` override changes the NFE alone.
+- `student_grid_cfg`: The hops. `steps` is both the number of experts and the NFE: sampling takes one step per expert and rejects a grid with another number of steps, such as one requested through `STUDENT_STEPS`.
 - `net.lora_rank`, `net.curve_terms`: Rank of the per-hop LoRA and number of curvature coefficients of a network built with [`make_ptd`](../../networks/utils/ptd_mixin.py).
 - `student_sample_type`: Hop transition in training and sampling. `"ode"` takes the Euler step; `"sde"` (default) keeps the hop's clean endpoint (`flow_to_x0` of the mean velocity at the hop's start) and draws the noise of the next node afresh, at every transition but the last.
 - `loss_config.march_last_hop`, `loss_config.march_steps`, `loss_config.march_shift`: Teacher march on the last hop, its number of Euler steps and the time shift under which its nodes are uniform.

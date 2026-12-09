@@ -33,7 +33,6 @@ Handles both unimodal (plain tensor) and multimodal (dict-of-tensors) inputs.
 
 from __future__ import annotations
 
-import bisect
 import time
 from typing import Any, Callable, Dict, TYPE_CHECKING
 
@@ -238,24 +237,6 @@ class PTDModel(FastGenModel):
             mean_velocity,
         )
 
-    @staticmethod
-    def _owning_hop(net: FastGenNetwork, step_index: int, num_steps: int) -> int:
-        """The expert that owns the start of interval ``step_index`` of a ``num_steps``-step student grid.
-
-        With one step per expert, that is the interval's own expert. On an anchored student grid, the
-        intervals of another step count start on nodes of the base grid that the scheduler selects
-        (``grid_kwargs.indices`` included), and the owner is the expert whose hop contains that node. An
-        unanchored grid shares no nodes across step counts, so its intervals map to the experts in proportion.
-        """
-        hops = net.ptd_hops
-        scheduler = net.noise_scheduler
-        base_steps = scheduler.student_base_steps
-        if num_steps == hops or base_steps is None or num_steps > base_steps:
-            return step_index * hops // num_steps
-        expert_nodes = scheduler.student_grid_indices(hops).tolist()
-        start = int(scheduler.student_grid_indices(num_steps)[step_index])
-        return bisect.bisect_right(expert_nodes, start) - 1
-
     def _advance_student_step(
         self,
         net: FastGenNetwork,
@@ -264,8 +245,16 @@ class PTDModel(FastGenModel):
         student_grid: torch.Tensor,
         condition: Any = None,
     ) -> TensorOrDict:
-        """Advance across ``student_grid[step_index:step_index + 2]`` with the hop expert that owns its start."""
+        """Advance across ``student_grid[step_index:step_index + 2]`` with the expert of that hop.
+
+        Every expert is trained on its own hop alone, so the grid must have one interval per expert.
+        """
         num_steps = len(student_grid) - 1
+        if num_steps != net.ptd_hops:
+            raise ValueError(
+                f"PTD takes one step per expert: got a {num_steps}-step student grid for {net.ptd_hops} experts. "
+                "The number of experts is student_grid_cfg.steps, and a STUDENT_STEPS override must match it."
+            )
         if not isinstance(step_index, int) or not 0 <= step_index < num_steps:
             raise ValueError(f"step_index must be an int in [0, {num_steps - 1}], got {step_index!r}.")
         batch_size = get_batch_size(state)
@@ -275,7 +264,7 @@ class PTDModel(FastGenModel):
             state,
             t,
             condition=condition,
-            hop=self._owning_hop(net, step_index, num_steps),
+            hop=step_index,
             fwd_pred_type="flow",
         )
         return self._transition(net, state, mean_velocity, t, t_next)

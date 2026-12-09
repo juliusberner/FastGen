@@ -352,6 +352,27 @@ def test_forward_validates_hop_and_returns_coefficients_then_mean_velocity():
     torch.testing.assert_close(x0, net.noise_scheduler.flow_to_x0(x, read[:, net.curve_terms], t))
 
 
+def test_hop_forward_never_applies_output_conditioning():
+    class _PinnedTokenNet(_ToyTokenNet):
+        def _condition_output(self, prediction, x_t, t, condition, fwd_pred_type, **context):
+            return torch.zeros_like(prediction)
+
+    torch.manual_seed(0)
+    cls = make_ptd(_PinnedTokenNet, _ToyPTD.PTD_SPEC)
+    net = _randomize_adapters(cls(student_grid_cfg=_explicit_grid(GRID), lora_rank=2, curve_terms=3))
+    x, t = _state(), torch.full((2,), 0.9, dtype=net.noise_scheduler.t_precision)
+
+    # The sampling read is the mean velocity of the training read: neither is constrained.
+    mean_velocity = net(x, t, hop=1)
+    assert mean_velocity.any()
+    assert torch.equal(mean_velocity, net(x, t, hop=1, curve=True)[:, net.curve_terms])
+    with pytest.raises(NotImplementedError, match="output conditioning"):
+        net(x, t, hop=1, apply_output_conditioning=True)
+    # The base model keeps its constraint.
+    with net.adapters_disabled():
+        assert not net(x, t).any()
+
+
 def test_make_ptd_rejects_networks_it_cannot_adapt():
     with pytest.raises(TypeError, match="FastGenNetwork"):
         make_ptd(torch.nn.Linear, PTD_SPEC_WAN)
@@ -667,10 +688,6 @@ def test_sampling_uses_the_expert_that_owns_each_interval(sample_type):
     try:
         sample = model.generator_fn(net, noise)
         assert hops == [0, 1, 2] and sample.shape == noise.shape and sample.dtype == noise.dtype
-        hops.clear()
-        with set_temp_global_vars({"STUDENT_STEPS": 6}):
-            model.generator_fn(net, noise)
-        assert hops == [0, 0, 1, 1, 2, 2]
     finally:
         handle.remove()
 
@@ -686,34 +703,31 @@ def test_sampling_uses_the_expert_that_owns_each_interval(sample_type):
         assert not torch.equal(sample, model.generator_fn(net, noise))
 
 
-@pytest.mark.parametrize(
-    ("timesteps", "experts", "indices", "steps", "expected"),
-    [
-        # Six experts sampled with fewer steps: each interval starts on a base node, owned by that node's expert.
-        ([0.999, 0.9, 0.8, 0.6, 0.4, 0.2, 0.0], 6, {4: [0, 1, 2, 5, 6]}, 4, [0, 1, 2, 5]),
-        ([0.999, 0.9, 0.8, 0.6, 0.4, 0.2, 0.0], 6, {4: [0, 1, 2, 5, 6]}, 3, [0, 2, 4]),
-        ([0.999, 0.9, 0.8, 0.6, 0.4, 0.2, 0.0], 6, {4: [0, 1, 2, 5, 6]}, 6, [0, 1, 2, 3, 4, 5]),
-        # Two experts on unequal parts of a four-interval base grid, sampled on the whole base grid.
-        ([0.999, 0.9, 0.6, 0.3, 0.0], 2, {2: [0, 1, 4]}, 2, [0, 1]),
-        ([0.999, 0.9, 0.6, 0.3, 0.0], 2, {2: [0, 1, 4]}, 4, [0, 1, 1, 1]),
-    ],
-)
-def test_sampling_on_an_anchored_grid_follows_the_selected_base_nodes(timesteps, experts, indices, steps, expected):
+def test_sampling_takes_one_step_per_expert_and_rejects_other_step_counts():
     torch.manual_seed(0)
+    # Two experts on unequal parts of a four-interval base grid.
     grid_cfg = StudentGridConfig(
-        steps=experts, grid_type="explicit", grid_kwargs={"timesteps": timesteps, "indices": indices}
+        steps=2, grid_type="explicit", grid_kwargs={"timesteps": [0.999, 0.9, 0.6, 0.3, 0.0], "indices": {2: [0, 1, 4]}}
     )
     net = _randomize_adapters(_ToyPTD(student_grid_cfg=grid_cfg, lora_rank=2, curve_terms=2))
-    assert net.ptd_hops == experts
+    assert net.ptd_hops == 2
     model = _model(net, "ode")
-    hops = []
-    handle = net.register_forward_hook(lambda module, args, output: hops.append(module._hop_ref.hop))
+    steps = []
+    handle = net.register_forward_hook(
+        lambda module, args, output: steps.append((module._hop_ref.hop, round(float(args[1][0]), 3)))
+    )
     try:
-        with set_temp_global_vars({"STUDENT_STEPS": steps}):
-            model.generator_fn(net, _state())
+        model.generator_fn(net, _state())
+        assert steps == [(0, 0.999), (1, 0.9)]
+        # No expert is trained for the intervals of another step count.
+        for student_steps in (1, 4):
+            steps.clear()
+            with set_temp_global_vars({"STUDENT_STEPS": student_steps}):
+                with pytest.raises(ValueError, match="one step per expert"):
+                    model.generator_fn(net, _state())
+            assert not steps
     finally:
         handle.remove()
-    assert hops == expected
 
 
 # ---------------------------------------------------------------------------

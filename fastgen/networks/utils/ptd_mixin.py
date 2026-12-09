@@ -387,7 +387,7 @@ class PTDMixin:
             raise ValueError(f"PTD heads predict a flow, got net_pred_type={self.net_pred_type!r}")
 
         # The configured grid rather than ``default_student_steps``: the process-wide ``STUDENT_STEPS``
-        # override changes the sampling NFE, never the number of experts.
+        # override never changes the number of experts, and PTD rejects sampling with another step count.
         hops = self.noise_scheduler.student_grid_cfg.steps
         if not isinstance(hops, int) or isinstance(hops, bool) or hops < 1:
             raise ValueError(f"student_grid_cfg.steps must be a positive int, got {hops!r}")
@@ -500,25 +500,31 @@ class PTDMixin:
     ) -> Any:
         """Run the expert of ``hop``, or the base model inside ``adapters_disabled``.
 
-        ``curve=False`` returns the hop's mean velocity like any single-time prediction, so every
-        ``fwd_pred_type`` applies. ``curve=True`` is the training read and returns, per modality,
+        ``curve=False`` returns the hop's mean velocity and converts it like a single-time prediction, so
+        every ``fwd_pred_type`` applies. ``curve=True`` is the training read and returns, per modality,
         ``[batch, curve_terms + 1, C, ...]``: the curvature coefficients, then the mean velocity, as native
-        flows. It accepts no ``fwd_pred_type`` and applies no output conditioning, which are defined on
-        single-time predictions.
+        flows; it accepts no ``fwd_pred_type``. Neither read applies the base network's output conditioning,
+        which is defined on single-time predictions: training and sampling carry the same unconstrained
+        state, as in PDD. The base model inside ``adapters_disabled`` keeps it.
         """
         ref = self._hop_ref
         if not ref.enabled:
             return super().forward(x_t, t, condition, **fwd_kwargs)
         if not isinstance(hop, int) or isinstance(hop, bool) or not 0 <= hop < self.ptd_hops:
             raise ValueError(f"PTD forward requires hop as an int in [0, {self.ptd_hops - 1}], got {hop!r}")
+        if fwd_kwargs.get("apply_output_conditioning", False):
+            raise NotImplementedError(
+                "PTD forward does not apply output conditioning: the base network's constraint acts on "
+                "single-time predictions, not on the mean velocity of a hop"
+            )
+        fwd_kwargs["apply_output_conditioning"] = False
         # The routing stays set after the call: activation-checkpoint recomputation replays the forward with it.
         ref.hop = hop
         ref.curve = curve
         if not curve:
             return super().forward(x_t, t, condition, **fwd_kwargs)
-        if "fwd_pred_type" in fwd_kwargs or fwd_kwargs.get("apply_output_conditioning", False):
-            raise TypeError("The PTD training read returns native flows without output conditioning")
-        fwd_kwargs["apply_output_conditioning"] = False
+        if "fwd_pred_type" in fwd_kwargs:
+            raise TypeError("The PTD training read returns native flows")
         output = super().forward(x_t, t, condition, **fwd_kwargs)
         if not isinstance(output, (torch.Tensor, dict)):
             raise TypeError(f"The PTD training read needs a tensor or per-modality dict, got {type(output).__name__}")
