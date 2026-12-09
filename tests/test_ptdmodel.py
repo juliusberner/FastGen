@@ -206,21 +206,17 @@ def test_hop_lora_starts_as_the_base_layer_and_routes_by_hop():
     assert torch.equal(layer(x), base(x))
 
 
-@pytest.mark.parametrize("link_idle_hops", [True, False])
-def test_idle_hops_receive_zero_gradients_only_when_linked(link_idle_hops):
+def test_only_the_active_hop_is_part_of_a_forward():
     ref = HopRef(2)
     base = torch.nn.Linear(4, 3)
-    layer = HopLoRALinear(base, rank=2, hop_ref=ref, link_idle_hops=link_idle_hops)
-    head = HopCurveHead(base, curve_terms=2, hop_ref=ref, link_idle_hops=link_idle_hops)
+    layer = HopLoRALinear(base, rank=2, hop_ref=ref)
+    head = HopCurveHead(base, curve_terms=2, hop_ref=ref)
     x = torch.randn(5, 4)
     (layer(x).sum() + head(x).sum()).backward()
 
     assert layer.lora_B[0].weight.grad is not None and head.heads[0].weight.grad.abs().sum() > 0
     for idle in (layer.lora_A[1].weight, layer.lora_B[1].weight, head.heads[1].weight, head.heads[1].bias):
-        if link_idle_hops:
-            assert idle.grad is not None and not idle.grad.any()
-        else:
-            assert idle.grad is None
+        assert idle.grad is None
 
 
 @pytest.mark.parametrize(("channel_layout", "patch_factor"), [("patch_major", 2), ("channel_major", 1)])
@@ -643,8 +639,9 @@ def test_transitions_follow_a_straight_noise_path_on_every_clock(kind):
 
     close(_model(net, "ode")._transition(net, start, mean_velocity, t, t_next), end)
 
+    model = _model(net, "sde")
     torch.manual_seed(3)
-    renoised = _model(net, "sde")._transition(net, start, mean_velocity, t, t_next)
+    renoised = model._transition(net, start, mean_velocity, t, t_next)
     torch.manual_seed(3)
     close(renoised, scheduler.forward_process(x0, randn_like(x0), t_next))
 
@@ -821,6 +818,47 @@ def test_inner_loop_takes_adam_steps_on_the_deviation_equation(kind, bias):
     assert all(state["t"] == inner_steps for state in model._inner_moments.values())
 
 
+def _with_optimizer(model, lr=1e-2):
+    """Give the harness the optimizer, scheduler and scaler that ``optimizers_schedulers_step`` drives."""
+    parameters = [parameter for parameter in model.net.parameters() if parameter.requires_grad]
+    model.net_optimizer = torch.optim.Adam(parameters, lr=lr, betas=(0.9, 0.99))
+    model.net_lr_scheduler = torch.optim.lr_scheduler.LambdaLR(model.net_optimizer, lambda step: 1.0)
+    model.grad_scaler = torch.amp.GradScaler(enabled=False)
+    return parameters
+
+
+def test_idle_hops_take_the_optimizer_step_with_a_zero_gradient():
+    net = _toy()
+    model = _model(net, inner_steps=0)
+    parameters = _with_optimizer(model)
+    grid = net.noise_scheduler.student_grid(net.ptd_hops)
+    layer = net.blocks[0]["mix"]
+
+    # The first hop is trained; the experts of the other hops have no gradient until the optimizer step.
+    model._compute_loss(_state(), 0, grid, None, None)[0]["total_loss"].backward()
+    assert layer.lora_B[0].weight.grad.any()
+    assert all(pair[hop].weight.grad is None for hop in (1, 2) for pair in (layer.lora_A, layer.lora_B))
+    model.optimizers_schedulers_step(1)
+    assert all(parameter.grad is not None for parameter in parameters)
+    assert not layer.lora_B[1].weight.grad.any() and not net.proj_out.fan_chead.heads[2].weight.grad.any()
+
+    # With its zero gradient, the first expert keeps moving on its momentum while the second hop is trained.
+    model.net_optimizer.zero_grad(set_to_none=True)
+    before = layer.lora_B[0].weight.detach().clone()
+    model._compute_loss(_state(), 1, grid, None, None)[0]["total_loss"].backward()
+    assert layer.lora_B[0].weight.grad is None
+    model.optimizers_schedulers_step(2)
+    assert not layer.lora_B[0].weight.grad.any()
+    assert not torch.equal(layer.lora_B[0].weight, before)
+
+    # The gradients of a trained hop are left as they are.
+    model.net_optimizer.zero_grad(set_to_none=True)
+    model._compute_loss(_state(), 2, grid, None, None)[0]["total_loss"].backward()
+    trained = layer.lora_B[2].weight.grad.clone()
+    model.optimizers_schedulers_step(3)
+    assert trained.any() and torch.equal(layer.lora_B[2].weight.grad, trained)
+
+
 def test_inner_loop_runs_after_the_optimizer_step_and_never_in_validation(monkeypatch):
     net = _toy()
     model = _model(net, inner_steps=1)
@@ -834,6 +872,7 @@ def test_inner_loop_runs_after_the_optimizer_step_and_never_in_validation(monkey
         "fastgen.methods.model.FastGenModel.optimizers_schedulers_step", lambda self, iteration: calls.append("step")
     )
     monkeypatch.setattr(PTDModel, "_inner_loop_step", lambda self, iteration: calls.append("inner"))
+    monkeypatch.setattr(PTDModel, "get_optimizers", lambda self, iteration: [])
     model.optimizers_schedulers_step(1)
     assert calls == ["step"]
     model._compute_loss(_state(), 0, grid, None, None)

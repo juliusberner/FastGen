@@ -27,6 +27,8 @@ Rollouts are data-free and lockstep: every rank trains the same hop in an
 iteration, and the detached end of the hop is carried to the next iteration
 (``CarryCallback``). ``student_sample_type="sde"`` replaces the noise of that
 state at every transition but the last, in training and in sampling alike.
+The experts of the other hops take the optimizer step with a zero gradient, so
+a momentum optimizer keeps moving them between their visits.
 
 Handles both unimodal (plain tensor) and multimodal (dict-of-tensors) inputs.
 """
@@ -565,6 +567,14 @@ class PTDModel(FastGenModel):
             }
 
     def optimizers_schedulers_step(self, iteration: int) -> None:
+        # An iteration trains one hop, and the experts of the other hops have no gradient. With a zero
+        # gradient instead, they take the optimizer step too: a momentum optimizer keeps moving every
+        # expert between its visits.
+        for optimizer in self.get_optimizers(iteration):
+            for group in optimizer.param_groups:
+                for parameter in group["params"]:
+                    if parameter.grad is None:
+                        parameter.grad = torch.zeros_like(parameter)
         super().optimizers_schedulers_step(iteration)
         if self._inner_statistics:
             self._inner_loop_step(iteration)

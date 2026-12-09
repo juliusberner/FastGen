@@ -65,15 +65,6 @@ class HopRef:
         self.enabled = True
 
 
-def _link_idle(parameters: Sequence[torch.Tensor], reference: torch.Tensor) -> torch.Tensor:
-    """A zero in *reference*'s dtype that depends on *parameters*, so autograd reports an exactly-zero
-    gradient for them."""
-    idle = reference.new_zeros(())
-    for parameter in parameters:
-        idle = idle + parameter.sum() * 0.0
-    return idle.to(reference.dtype)
-
-
 def _adopt_base_keys(state_dict: Dict[str, Any], prefix: str, base: str) -> None:
     """Move the ``weight`` / ``bias`` that the un-wrapped ``nn.Linear`` has under *prefix* to the frozen base
     layer at ``prefix + base``, so a checkpoint of the base network loads into its PTD variant."""
@@ -86,15 +77,13 @@ class HopLoRALinear(nn.Module):
     """A frozen ``nn.Linear`` with one LoRA pair per hop: ``y = W x + b + B_hop A_hop x``.
 
     ``A`` is drawn from ``N(0, 1 / rank^2)`` and ``B`` starts at zero, so every hop starts as the base layer.
-    With ``link_idle_hops``, the pairs of the other hops stay in the autograd graph with an exactly-zero
-    gradient, so a momentum optimizer keeps moving them between their visits.
+    Only the pair of the active hop is part of a forward.
     """
 
-    def __init__(self, base: nn.Linear, rank: int, hop_ref: HopRef, link_idle_hops: bool = True):
+    def __init__(self, base: nn.Linear, rank: int, hop_ref: HopRef):
         super().__init__()
         self.base = base
         self.hop_ref = hop_ref
-        self.link_idle_hops = link_idle_hops
         factory = dict(dtype=base.weight.dtype, device=base.weight.device)
         self.lora_A = nn.ModuleList(
             nn.Linear(base.in_features, rank, bias=False, **factory) for _ in range(hop_ref.num_hops)
@@ -153,13 +142,7 @@ class HopLoRALinear(nn.Module):
         if not ref.enabled:
             return y
         lora_a, lora_b = self.lora_A[ref.hop], self.lora_B[ref.hop]
-        y = y + lora_b(lora_a(x.to(lora_a.weight.dtype))).to(y.dtype)
-        if not self.link_idle_hops:
-            return y
-        idle = [
-            pair[hop].weight for hop in range(ref.num_hops) if hop != ref.hop for pair in (self.lora_A, self.lora_B)
-        ]
-        return y + _link_idle(idle, y)
+        return y + lora_b(lora_a(x.to(lora_a.weight.dtype))).to(y.dtype)
 
 
 class HopCurveHead(nn.Module):
@@ -169,10 +152,9 @@ class HopCurveHead(nn.Module):
     least-squares statistics of the curvature-head inner loop without another forward pass.
     """
 
-    def __init__(self, base: nn.Linear, curve_terms: int, hop_ref: HopRef, link_idle_hops: bool = True):
+    def __init__(self, base: nn.Linear, curve_terms: int, hop_ref: HopRef):
         super().__init__()
         self.hop_ref = hop_ref
-        self.link_idle_hops = link_idle_hops
         self.capture = False
         self.captured: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         self.heads = nn.ModuleList(
@@ -192,16 +174,10 @@ class HopCurveHead(nn.Module):
                     nn.init.zeros_(head.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        ref = self.hop_ref
-        y = self.heads[ref.hop](x)
+        y = self.heads[self.hop_ref.hop](x)
         if self.capture:
             self.captured = (x.detach(), y)
-        if not self.link_idle_hops:
-            return y
-        idle = [
-            parameter for hop in range(ref.num_hops) if hop != ref.hop for parameter in self.heads[hop].parameters()
-        ]
-        return y + _link_idle(idle, y)
+        return y
 
 
 class PTDOutputProj(nn.Module):
@@ -221,15 +197,14 @@ class PTDOutputProj(nn.Module):
         curve_terms: int,
         patch_factor: int,
         channel_layout: str,
-        link_idle_hops: bool = True,
     ):
         super().__init__()
         self.hop_ref = hop_ref
         self.curve_terms = curve_terms
         self.patch_factor = patch_factor
         self.channel_layout = channel_layout
-        self.main = HopLoRALinear(base, base.out_features, hop_ref, link_idle_hops)
-        self.fan_chead = HopCurveHead(base, curve_terms, hop_ref, link_idle_hops)
+        self.main = HopLoRALinear(base, base.out_features, hop_ref)
+        self.fan_chead = HopCurveHead(base, curve_terms, hop_ref)
 
     @property
     def weight(self) -> torch.Tensor:
@@ -357,7 +332,6 @@ class PTDMixin:
         *args,
         lora_rank: int = 128,
         curve_terms: int = 8,
-        link_idle_hops: bool = True,
         ptd_spec: Optional[PTDSpec] = None,
         **kwargs,
     ):
@@ -366,8 +340,6 @@ class PTDMixin:
         Args:
             lora_rank: Rank of the per-hop LoRA on every target layer.
             curve_terms: Number of curvature coefficients per hop, ``K`` in ``1..8``.
-            link_idle_hops: Keep the adapters of the hops that are not trained in an iteration in the
-                autograd graph with a zero gradient, so a momentum optimizer keeps moving them.
         """
         if not isinstance(lora_rank, int) or isinstance(lora_rank, bool) or lora_rank < 1:
             raise ValueError(f"lora_rank must be a positive int, got {lora_rank!r}")
@@ -400,7 +372,7 @@ class PTDMixin:
             num_wrapped += _wrap_linears(
                 nested_get(self, root_path, separator="."),
                 spec.lora_targets,
-                lambda linear: HopLoRALinear(linear, lora_rank, self._hop_ref, link_idle_hops),
+                lambda linear: HopLoRALinear(linear, lora_rank, self._hop_ref),
             )
         if num_wrapped == 0:
             raise ValueError(
@@ -425,7 +397,7 @@ class PTDMixin:
                         f"out_features={base.out_features} is not divisible by out_channels={out_channels}."
                     )
                 patch_factor = base.out_features // out_channels
-            projection = PTDOutputProj(base, self._hop_ref, curve_terms, patch_factor, layout, link_idle_hops)
+            projection = PTDOutputProj(base, self._hop_ref, curve_terms, patch_factor, layout)
             nested_set(self, path, projection, separator=".")
             output_paths[key] = path
         # Paths rather than modules: storing the layers again would register them twice.
@@ -540,9 +512,9 @@ def make_ptd(
 ) -> type:
     """Create a PTD variant of ``base_cls`` bound to ``spec``.
 
-    The result takes the base network arguments plus optional ``lora_rank=``, ``curve_terms=`` and
-    ``link_idle_hops=``. Module-level wrappers should pass ``module=__name__`` so the generated class is
-    importable as a network ``_target_`` from the module where it is bound.
+    The result takes the base network arguments plus optional ``lora_rank=`` and ``curve_terms=``.
+    Module-level wrappers should pass ``module=__name__`` so the generated class is importable as a
+    network ``_target_`` from the module where it is bound.
     """
     if not issubclass(base_cls, FastGenNetwork):
         raise TypeError(f"PTD can only wrap a FastGenNetwork, got {base_cls.__name__}")
