@@ -152,6 +152,8 @@ def _model(net, sample_type="ode", **loss_overrides):
         student_sample_type=sample_type,
         guidance_cfg=GuidanceConfig(),
         teacher=None,
+        load_student_weights=True,
+        pretrained_student_net_path=None,
     )
     model.net = net
     model.teacher = SharedBaseTeacher(net)
@@ -380,6 +382,18 @@ def test_make_ptd_rejects_networks_it_cannot_adapt():
     )
     with pytest.raises(ValueError, match="matched no nn.Linear"):
         unmatched(student_grid_cfg=_explicit_grid(GRID))
+
+    class _VideoOnlyNet(_ToyAVNet):
+        modalities = ("video",)
+
+    audio_spec = PTDSpec(
+        final_linear={"audio": "audio_proj_out"},
+        channel_layout="channel_major",
+        lora_roots=("blocks",),
+        lora_targets=("mix",),
+    )
+    with pytest.raises(ValueError, match="named no output projection"):
+        make_ptd(_VideoOnlyNet, audio_spec)(student_grid_cfg=_explicit_grid(GRID))
     for kwargs in ({"lora_rank": 0}, {"curve_terms": 9}):
         with pytest.raises(ValueError):
             _ToyPTD(student_grid_cfg=_explicit_grid(GRID), **kwargs)
@@ -931,6 +945,12 @@ def test_build_model_requires_a_ptd_network_and_uses_its_base_as_the_teacher(mon
     del model.teacher
     model.build_model()
     assert isinstance(model.teacher, SharedBaseTeacher) and model.teacher.base_net is model.net
+
+    # A student checkpoint would replace the trunk that is the teacher.
+    model.config.pretrained_student_net_path = "student.pth"
+    with pytest.raises(ValueError, match="explicit separate teacher"):
+        model.build_model()
+    model.config.pretrained_student_net_path = None
 
     model.net = _ToyTokenNet(student_grid_cfg=_explicit_grid(GRID))
     with pytest.raises(TypeError, match="requires a PTD network"):

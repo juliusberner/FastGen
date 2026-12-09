@@ -400,6 +400,11 @@ class PTDMixin:
             projection = PTDOutputProj(base, self._hop_ref, curve_terms, patch_factor, layout)
             nested_set(self, path, projection, separator=".")
             output_paths[key] = path
+        if not output_paths:
+            raise ValueError(
+                f"PTDSpec named no output projection for {type(self).__name__} "
+                f"(spec paths {sorted(spec.final_linears.values())}, enabled modalities {enabled})."
+            )
         # Paths rather than modules: storing the layers again would register them twice.
         self._ptd_output_paths: Union[str, Dict[str, str]] = (
             output_paths[None] if isinstance(spec.final_linear, str) else output_paths

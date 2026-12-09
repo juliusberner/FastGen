@@ -144,6 +144,17 @@ class PTDModel(FastGenModel):
         super().build_model()
         if not hasattr(self.net, "ptd_hops"):
             raise TypeError(f"{type(self).__name__} requires a PTD network (see make_ptd).")
+        if (
+            self.config.teacher is None
+            and self.config.load_student_weights
+            and self.config.pretrained_student_net_path is not None
+        ):
+            # The checkpoint would load into the trunk that, with the adapters off, is the teacher, and
+            # silently replace the teacher's base weights.
+            raise ValueError(
+                "pretrained_student_net_path with the shared-trunk teacher requires an explicit separate "
+                "teacher; load adapters alone through trainer.checkpointer.pretrained_ckpt_path."
+            )
         self.load_student_weights_and_ema()
         self.build_teacher()
 
@@ -317,11 +328,9 @@ class PTDModel(FastGenModel):
             if march:
                 target = self._march_mean_velocity(state, t_start[0], t_end[0], condition, neg_condition)
             else:
-                # One read time in each half of the hop, in random order, shared by the batch.
+                # One read time in each half of the hop, shared by the batch.
                 tau = torch.rand(2, device=device, dtype=student_grid.dtype) * 0.5
                 tau[1] += 0.5
-                if torch.rand((), device=device) < 0.5:
-                    tau = tau.flip(0)
                 reads, slopes = [], []
                 for read_tau in tau:
                     read_tau = read_tau.expand(batch_size)
