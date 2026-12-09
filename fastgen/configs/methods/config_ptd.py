@@ -40,8 +40,8 @@ class LossConfig:
 
 @attrs.define
 class ModelConfig(BaseModelConfig):
-    # Hop transition in training and sampling: "ode" takes the Euler step; "sde" keeps the hop's clean
-    # endpoint and draws the noise of the next node afresh, at every transition but the last.
+    # Hop transition in training and sampling: "ode" takes the Euler step; "sde" keeps the clean end of
+    # the hop's chord and draws the noise of the next node afresh, at every transition but the last.
     student_sample_type: str = "sde"
     # config for losses
     loss_config: LossConfig = attrs.field(factory=LossConfig)

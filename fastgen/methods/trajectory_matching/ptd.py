@@ -44,7 +44,7 @@ from fastgen.methods import FastGenModel
 from fastgen.methods.backward_simulation import attach_trajectory_carry, resolve_trajectory_point
 from fastgen.networks.lora_utils import SharedBaseTeacher
 from fastgen.utils.guidance import predict_with_guidance
-from fastgen.utils.tensor import expand_like
+from fastgen.utils.tensor import expand_like, to_high_precision
 from fastgen.utils.tree_utils import (
     DICT_TYPES,
     TensorOrDict,
@@ -222,17 +222,25 @@ class PTDModel(FastGenModel):
     ) -> TensorOrDict:
         """The state at ``t_next`` of a hop that starts at ``state`` with ``mean_velocity``.
 
-        ``"ode"`` and the last hop take the Euler step on the shared time. ``"sde"`` keeps the hop's clean
-        endpoint and draws the noise of the next node afresh. The clean endpoint is ``flow_to_x0`` of the mean
-        velocity at the hop's start: the end of the hop's chord where a modality's noise level is the shared
-        time, and the mean velocity read as the flow at the hop's start where its clock is warped.
+        ``"ode"`` and the last hop take the Euler step on the shared time, which is the end of the hop's
+        chord. ``"sde"`` keeps the clean end of that chord and draws the noise of the next node afresh. The
+        two ends of the hop determine the clean sample on every modality's own noise path
+        (``points_to_x0``), also where its clock is warped against the shared time: there the mean velocity
+        over the hop is not the flow at its start.
         """
+        hop_length = t_next - t
         if self.config.student_sample_type == "sde" and bool((t_next > 0).all()):
             scheduler = net.noise_scheduler
-            x0 = scheduler.flow_to_x0(state, mean_velocity, t)
+            # In high precision: a short hop determines its clean end from a small difference of its two ends.
+            chord_end = per_modality(
+                lambda x, velocity: to_high_precision(x) + expand_like(hop_length, x) * to_high_precision(velocity),
+                state,
+                mean_velocity,
+            )
+            x0 = scheduler.points_to_x0(state, chord_end, t, t_next)
             return scheduler.forward_process(x0, randn_like(x0), t_next)
         return per_modality(
-            lambda x, velocity: x + expand_like((t_next - t).to(x.dtype), x) * velocity.to(x.dtype),
+            lambda x, velocity: x + expand_like(hop_length.to(x.dtype), x) * velocity.to(x.dtype),
             state,
             mean_velocity,
         )

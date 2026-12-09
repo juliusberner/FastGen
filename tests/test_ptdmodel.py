@@ -570,7 +570,7 @@ def test_last_hop_regresses_the_teacher_march(kind):
 
 
 @pytest.mark.parametrize("kind", ["token", "av"])
-def test_transition_ode_is_euler_and_sde_keeps_the_clean_endpoint(kind):
+def test_transition_ode_is_euler_and_sde_keeps_the_clean_end_of_the_chord(kind):
     net = _toy(kind)
     state = _state(kind)
     velocity = per_modality(torch.randn_like, state)
@@ -585,23 +585,25 @@ def test_transition_ode_is_euler_and_sde_keeps_the_clean_endpoint(kind):
     torch.manual_seed(7)
     renoised = model._transition(net, state, velocity, t, t_next)
 
-    # The clean endpoint reads the mean velocity as the flow at the hop's start, on each modality's own clock:
-    # x - (sigma / sigma')(t) v, which is the end of the hop's chord, x - t v, where sigma is the shared time.
-    def clean_endpoint(x, v, s, slope):
-        return x - expand_like(s / slope, x).float() * v
+    # The two ends of the hop, x and x - 0.3 v, lie on one noise path of each modality; its clean sample is
+    # x - sigma(t) (t - t') / (sigma(t) - sigma(t')) v on that modality's own clock.
+    def clean_end(x, v, s, s_next):
+        return x - expand_like(s * 0.3 / (s - s_next), x).float() * v
 
-    x0 = per_modality(clean_endpoint, state, velocity, scheduler.sigma(t), scheduler.sigma_prime(t))
+    x0 = per_modality(clean_end, state, velocity, scheduler.sigma(t), scheduler.sigma(t_next))
     per_modality(
         lambda actual, reference: torch.testing.assert_close(actual, reference, rtol=1e-5, atol=1e-6),
         x0,
-        scheduler.flow_to_x0(state, velocity, t),
+        scheduler.points_to_x0(state, euler, t, t_next),
     )
-    chord_end = per_modality(lambda x, v: x - 0.9 * v, state, velocity)
+    # Where the noise level is the shared time, this is the mean velocity read as the flow at the hop's
+    # start, x - t v. On a warped clock the two differ: the mean velocity of a hop is not that flow.
+    start_flow = scheduler.flow_to_x0(state, velocity, t)
     if kind == "token":
-        torch.testing.assert_close(x0, chord_end, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(x0, start_flow, rtol=1e-5, atol=1e-6)
     else:
-        torch.testing.assert_close(x0["video"], chord_end["video"], rtol=1e-5, atol=1e-6)
-        assert not torch.allclose(x0["audio"], chord_end["audio"])
+        torch.testing.assert_close(x0["video"], start_flow["video"], rtol=1e-5, atol=1e-6)
+        assert not torch.allclose(x0["audio"], start_flow["audio"])
 
     # The noise of the next node is drawn afresh onto that endpoint.
     torch.manual_seed(7)
@@ -621,6 +623,30 @@ def test_transition_ode_is_euler_and_sde_keeps_the_clean_endpoint(kind):
     # The last hop always ends on the Euler step.
     clean = model._transition(net, state, velocity, t, torch.zeros_like(t))
     per_modality(lambda actual, x, v: torch.testing.assert_close(actual, x - 0.9 * v), clean, state, velocity)
+
+
+@pytest.mark.parametrize("kind", ["token", "av"])
+def test_transitions_follow_a_straight_noise_path_on_every_clock(kind):
+    """From the exact mean velocity of a hop of ``x(t) = alpha(t) x0 + sigma(t) eps``, the Euler step lands
+    on the path and the re-noised transition on its clean sample, also on the warped audio clock."""
+    net = _toy(kind)
+    scheduler = net.noise_scheduler
+    x0 = _state(kind)
+    eps = per_modality(torch.randn_like, x0)
+    t = torch.full((2,), 0.947, dtype=scheduler.t_precision)
+    t_next = torch.full((2,), 0.857, dtype=scheduler.t_precision)
+    start, end = scheduler.forward_process(x0, eps, t), scheduler.forward_process(x0, eps, t_next)
+    mean_velocity = per_modality(lambda x_end, x_start: (x_end - x_start) / (0.857 - 0.947), end, start)
+
+    def close(actual, reference):
+        per_modality(lambda a, b: torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-4), actual, reference)
+
+    close(_model(net, "ode")._transition(net, start, mean_velocity, t, t_next), end)
+
+    torch.manual_seed(3)
+    renoised = _model(net, "sde")._transition(net, start, mean_velocity, t, t_next)
+    torch.manual_seed(3)
+    close(renoised, scheduler.forward_process(x0, randn_like(x0), t_next))
 
 
 # ---------------------------------------------------------------------------
