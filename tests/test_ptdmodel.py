@@ -560,7 +560,7 @@ def test_loss_is_the_two_read_least_squares_with_routed_gradients(kind):
         plain = plain + 0.5 * sum(r.pow(2).mean() for r in residuals)
         mean_residual = 0.5 * (residuals[0] + residuals[1])
         deviation_only = deviation_only + 0.5 * sum((r - mean_residual).pow(2).mean() for r in residuals)
-    torch.testing.assert_close(loss_map["total_loss"], plain)
+    torch.testing.assert_close(loss_map["total_loss"], plain, check_dtype=False)
 
     # The coefficients learn from the deviation equation alone, unlike under the plain least squares.
     head = model.curve_head.heads[PTDCurveHead.UNIMODAL if kind == "token" else "audio"][hop].weight
@@ -582,7 +582,7 @@ def test_modality_lossnorm_weighs_every_modality_equally():
     net = _toy("av")
     model = _model(net, inner_steps=0, modality_lossnorm=True)
     loss_map, _, _ = model._compute_loss(_state("av"), 0, net.noise_scheduler.student_grid(net.ptd_hops), None, None)
-    torch.testing.assert_close(loss_map["total_loss"], torch.tensor(2.0))
+    torch.testing.assert_close(loss_map["total_loss"], torch.tensor(2.0), check_dtype=False)
     assert loss_map["total_loss"].requires_grad
 
 
@@ -624,7 +624,7 @@ def test_last_hop_regresses_the_teacher_march(kind):
     expected = sum(per_modality(torch.nn.functional.mse_loss, velocity, target).values()) if kind == "av" else None
     if kind == "token":
         expected = torch.nn.functional.mse_loss(velocity, target)
-    torch.testing.assert_close(loss_map["total_loss"], expected)
+    torch.testing.assert_close(loss_map["total_loss"], expected, check_dtype=False)
     assert not any("curve_expl" in name for name in loss_map)
 
     # Without the march, the last hop is read like every other hop.

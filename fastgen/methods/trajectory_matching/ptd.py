@@ -66,6 +66,7 @@ from fastgen.utils.tree_utils import (
     get_device,
     per_modality,
     randn_like,
+    to,
     to_dict,
 )
 import fastgen.utils.logging_utils as logger
@@ -98,11 +99,6 @@ def _combine(weights: torch.Tensor, coefficients: torch.Tensor) -> torch.Tensor:
     """``sum_j weights[:, j] * coefficients[:, j]`` for ``[batch, K]`` weights and ``[batch, K, ...]`` coefficients."""
     weights = weights.view(*weights.shape, *([1] * (coefficients.dim() - 2))).to(coefficients.dtype)
     return (weights * coefficients).sum(dim=1)
-
-
-def _to_loss_precision(x: torch.Tensor) -> torch.Tensor:
-    """Losses are evaluated in at least float32."""
-    return x.to(torch.promote_types(x.dtype, torch.float32))
 
 
 def _full_tensor(parameter: torch.Tensor) -> torch.Tensor:
@@ -184,17 +180,18 @@ class PTDModel(FastGenModel):
     # ------------------------------------------------------------------
 
     def _teacher_flow(self, x_t: TensorOrDict, t: torch.Tensor, condition: Any, neg_condition: Any) -> TensorOrDict:
-        """Return one guided teacher flow in the state's dtype."""
+        """Return one guided teacher flow, unrounded."""
         # ``skip_inactive=False`` keeps the set of forwards identical on every rank.
         return predict_with_guidance(
             self.teacher,
-            x_t,
+            to(x_t, dtype=self.precision),
             t,
             guidance_cfg=self.config.guidance_cfg,
             condition=condition,
             neg_condition=neg_condition,
             skip_inactive=False,
             fwd_pred_type="flow",
+            output_dtype=None,
         )
 
     def _march_nodes(self, t_start: torch.Tensor, t_end: torch.Tensor) -> torch.Tensor:
@@ -231,7 +228,7 @@ class PTDModel(FastGenModel):
             end = scheduler.step(end, flow, t, t_next, pred_type="flow", sample_type="ode")
         hop_length = t_end - t_start
         return per_modality(
-            lambda x_end, x_start: _to_loss_precision(x_end - x_start) / hop_length.to(torch.float32), end, state
+            lambda x_end, x_start: (to_high_precision(x_end) - to_high_precision(x_start)) / hop_length, end, state
         )
 
     # ------------------------------------------------------------------
@@ -331,7 +328,8 @@ class PTDModel(FastGenModel):
                 projection.capture = True
 
         prediction = per_modality(
-            _to_loss_precision, self.net(state, t_start, condition=condition, hop=hop, curve=True)
+            to_high_precision,
+            self.net(state, t_start, condition=condition, hop=hop, curve=True, output_dtype=None),
         )
         coefficients = per_modality(lambda p: p[:, :curve_terms], prediction)
         mean_velocity = per_modality(lambda p: p[:, curve_terms], prediction)
@@ -359,7 +357,7 @@ class PTDModel(FastGenModel):
                         coefficients_detached,
                     )
                     read = self._teacher_flow(point, t_start + read_tau * hop_length, condition, neg_condition)
-                    reads.append(per_modality(_to_loss_precision, read))
+                    reads.append(per_modality(to_high_precision, read))
                     slopes.append(read_slopes)
                 target = per_modality(lambda first, second: 0.5 * (first + second), *reads)
                 mean_slopes = 0.5 * (slopes[0] + slopes[1])
@@ -405,10 +403,11 @@ class PTDModel(FastGenModel):
         loss_map = {"total_loss": sum(to_dict(loss).values()), **metrics}
 
         with torch.no_grad():
-            x0_approx = self.net.noise_scheduler.flow_to_x0(state, velocity_detached, t_start)
+            velocity = per_modality(lambda v, x: v.to(x.dtype), velocity_detached, state)
+            x0_approx = self.net.noise_scheduler.flow_to_x0(state, velocity, t_start)
             next_state = None
             if hop + 1 < num_hops:
-                next_state = self._transition(self.net, state, velocity_detached, t_start, t_end)
+                next_state = self._transition(self.net, state, velocity, t_start, t_end)
         return loss_map, x0_approx, next_state
 
     # ------------------------------------------------------------------
@@ -455,7 +454,7 @@ class PTDModel(FastGenModel):
     ) -> None:
         """Accumulate the normal equations of the curvature heads for the deviation equation of this batch.
 
-        The heads are linear, so their least-squares problem is determined by ``S = sum z z^T`` over the head
+        In the model's precision. The heads are linear, so their least-squares problem is determined by ``S = sum z z^T`` over the head
         inputs ``z = [features; 1]`` (the features alone for a head without a bias) and ``B = sum z b^T`` with
         the per-token targets ``b``: the read deviations mapped back to the head's output layout through the
         network's linear unpatchify, which autograd provides. ``slopes`` are the centred velocity weights of
@@ -463,13 +462,14 @@ class PTDModel(FastGenModel):
         """
         curve_terms = self.net.curve_terms
         weights = torch.stack([s[0].detach() for s in slopes])  # [reads, K]: the read times are batch-uniform
-        gram = (weights.T @ weights).float()
+        precision = self.precision
+        gram = (weights.T @ weights).to(precision)
         for key, projection in self._output_projections().items():
             coeffs = coefficients if key is None else coefficients[key]
             features, output = projection.captured
             projection.capture, projection.captured = False, None
             with torch.no_grad():
-                modality_reads = [(read if key is None else read[key]).float() for read in reads]
+                modality_reads = [(read if key is None else read[key]).to(precision) for read in reads]
                 mean_read = sum(modality_reads) / len(modality_reads)
                 target = 0.0
                 energy = 0.0
@@ -477,14 +477,15 @@ class PTDModel(FastGenModel):
                     deviation = (read - mean_read).unsqueeze(1)
                     energy += float(deviation.pow(2).sum())
                     target = (
-                        target + read_weights.float().view(1, curve_terms, *([1] * (deviation.dim() - 2))) * deviation
+                        target
+                        + read_weights.to(precision).view(1, curve_terms, *([1] * (deviation.dim() - 2))) * deviation
                     )
             # Token selection and output scale of the unpatchify, then the per-token targets in the head layout.
             selection = torch.autograd.grad(coeffs.sum(), output, retain_graph=True)[0]
-            head_target = torch.autograd.grad((coeffs.float() * target).sum(), output, retain_graph=True)[0]
+            head_target = torch.autograd.grad((coeffs * target).sum(), output, retain_graph=True)[0]
             with torch.no_grad():
                 width = output.shape[-1]
-                selection = selection.reshape(-1, width).float()
+                selection = selection.reshape(-1, width).to(precision)
                 rows = (selection.abs().sum(dim=-1) > 0).nonzero(as_tuple=False).squeeze(1)
                 selected = selection[rows]
                 scale = float(selected.mean()) if selected.numel() else 1.0
@@ -496,16 +497,16 @@ class PTDModel(FastGenModel):
                 head_target = head_target.reshape(-1, width)
                 has_bias = self.curve_head.head(hop, key).bias is not None
                 dim = features.shape[-1] + int(has_bias)
-                normal = torch.zeros(dim, dim, device=features.device, dtype=torch.float32)
-                moment = torch.zeros(dim, width, device=features.device, dtype=torch.float32)
-                # Chunked, so the selected rows are never materialized at once. The sums need IEEE float32
-                # matmuls, the default of ``trainer.tf32_matmul``.
+                normal = torch.zeros(dim, dim, device=features.device, dtype=precision)
+                moment = torch.zeros(dim, width, device=features.device, dtype=precision)
+                # Chunked, so the selected rows are never materialized at once. In float32, the sums need
+                # IEEE matmuls, the default of ``trainer.tf32_matmul``.
                 for chunk in rows.split(4096):
-                    z = features.index_select(0, chunk).float()
+                    z = features.index_select(0, chunk).to(precision)
                     if has_bias:
                         z = torch.cat([z, z.new_ones(z.shape[0], 1)], dim=1)
                     normal.addmm_(z.T, z)
-                    moment.addmm_(z.T, head_target.index_select(0, chunk).float())
+                    moment.addmm_(z.T, head_target.index_select(0, chunk).to(precision))
                 self._inner_statistics.setdefault((hop, key), []).append(
                     {
                         "normal": normal.cpu(),
@@ -548,10 +549,10 @@ class PTDModel(FastGenModel):
 
             def full_weight() -> torch.Tensor:
                 """The head's ``[weight, bias]`` on the method's device; FSDP may keep its shards on the CPU."""
-                weight = _full_tensor(linear.weight).detach().to(self.device, torch.float32)
+                weight = _full_tensor(linear.weight).detach().to(self.device, self.precision)
                 if linear.bias is None:
                     return weight
-                bias = _full_tensor(linear.bias).detach().to(self.device, torch.float32)
+                bias = _full_tensor(linear.bias).detach().to(self.device, self.precision)
                 return torch.cat([weight, bias.unsqueeze(1)], dim=1)
 
             def evaluate(weight: torch.Tensor) -> tuple[float, torch.Tensor]:

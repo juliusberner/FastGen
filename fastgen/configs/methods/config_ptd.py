@@ -32,7 +32,7 @@ class LossConfig:
     march_shift: float | None = None
     # steps of curve_head_inner_optimizer on the curvature heads of the trained hop after every optimizer
     # step, each on the exact gradient of the batch's deviation equation at the heads' current weights
-    # (0 disables them); their least-squares statistics need IEEE float32 matmuls, the default
+    # (0 disables them); their float32 least-squares statistics need IEEE matmuls, the default
     # trainer.tf32_matmul=False
     inner_steps: int = 0
     # multimodal networks: divide each modality's loss by its own detached value
