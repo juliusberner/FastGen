@@ -53,7 +53,7 @@ def create_config():
     # ---- last hop: teacher Euler steps spaced like the release sampler ----
     config.model.loss_config.march_steps = MARCH_STEPS
     config.model.loss_config.march_shift = MINIMAX_H3_FLOW_SHIFT
-    # ---- curvature heads: four additional optimizer steps per visit ----
+    # ---- curvature heads: four steps of their inner optimizer after every optimizer step ----
     config.model.loss_config.inner_steps = 4
 
     # ---- optimizer ----

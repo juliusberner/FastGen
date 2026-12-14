@@ -44,7 +44,7 @@ network, like the fake score of a distribution-matching method.
 
 import contextlib
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import nn
@@ -177,6 +177,11 @@ class PTDCurveHead(FastGenModule):
     # Name of the sole output projection of a unimodal network.
     UNIMODAL = "output"
 
+    # Dtype that the heads compute in; ``None`` follows the model's precision. A network that computes its
+    # output projections in another dtype sets it on the heads it creates, so that they read the same
+    # features in the same precision.
+    pinned_precision_model: Optional[torch.dtype] = None
+
     def __init__(self, features: Mapping[Optional[str], Tuple[int, int, bool]], num_hops: int):
         """
         Args:
@@ -196,13 +201,18 @@ class PTDCurveHead(FastGenModule):
         for parameter in self.parameters():
             nn.init.zeros_(parameter)
 
-    def hop_parameters(self, hop: int) -> List[nn.Parameter]:
-        """The parameters of the heads of ``hop``, over all output projections."""
-        return [parameter for heads in self.heads.values() for parameter in heads[hop].parameters()]
+    @property
+    def precision_model(self) -> Optional[torch.dtype]:
+        pinned = self.pinned_precision_model
+        return super().precision_model if pinned is None else pinned
+
+    def head(self, hop: int, key: Optional[str] = None) -> nn.Linear:
+        """The head of ``hop`` on the output projection ``key``."""
+        return self.heads[self.UNIMODAL if key is None else key][hop]
 
     def forward(self, features: torch.Tensor, hop: int, key: Optional[str] = None) -> torch.Tensor:
         """The curvature coefficients of ``hop`` from the final ``features`` of the output projection ``key``."""
-        return self.heads[self.UNIMODAL if key is None else key][hop](features)
+        return self.head(hop, key)(features)
 
 
 class PTDOutputProj(nn.Module):
@@ -214,6 +224,9 @@ class PTDOutputProj(nn.Module):
     their own root (``PTDCurveHead``). The head axis is inserted immediately before the channel axis, as
     for PDD (``CHANNEL_LAYOUTS``), so the unpatchified channel axis of the training read is
     ``(curve_terms + 1, C)``: the coefficients, then ``h``.
+
+    With ``capture`` set, the training read keeps the heads' input and output in ``captured``, from which
+    the method builds the least-squares statistics of its inner loop without another forward pass.
     """
 
     def __init__(
@@ -233,6 +246,8 @@ class PTDOutputProj(nn.Module):
         # The modality of this projection in a multimodal network, which names its heads.
         self.key = key
         self.main = HopLoRALinear(base, base.out_features, hop_ref)
+        self.capture = False
+        self.captured: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         self.attach_curve_head(None)
 
     def attach_curve_head(self, curve_head: Optional[PTDCurveHead]) -> None:
@@ -281,7 +296,10 @@ class PTDOutputProj(nn.Module):
             )
         terms = self.curve_terms
         mean_velocity = self.main(x)
-        coefficients = self.curve_head(x, ref.hop, self.key).to(mean_velocity.dtype)
+        coefficients = self.curve_head(x, ref.hop, self.key)
+        if self.capture:
+            self.captured = (x.detach(), coefficients)
+        coefficients = coefficients.to(mean_velocity.dtype)
         if self.channel_layout == "channel_major":
             mean_velocity = mean_velocity.unsqueeze(-2)
             coefficients = coefficients.unflatten(-1, (terms, -1))

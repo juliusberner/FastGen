@@ -138,6 +138,18 @@ def _held_targets(
     )
 
 
+def _optimizer_root(model_dict: torch.nn.ModuleDict, name: str) -> torch.nn.Module:
+    """The model root that the optimizer ``name`` optimizes: the root of the same name, or else the root
+    with the longest name ``<root>`` for which the optimizer is ``<root>_<suffix>``, as a second optimizer of
+    one root is named (PTD's ``curve_head_inner``)."""
+    if name in model_dict:
+        return model_dict[name]
+    roots = [root for root in model_dict if name.startswith(f"{root}_")]
+    if not roots:
+        raise KeyError(f"Optimizer {name!r} names no model root; the roots are {list(model_dict)}.")
+    return model_dict[max(roots, key=len)]
+
+
 def _checkpoint_plan(path, model_dict, optimizer_dict, **options) -> dict:
     """Describe the ordered work before any format-specific collective or target mutation."""
     return {
@@ -787,7 +799,9 @@ class Checkpointer:
                 logger.warning(f"Optimizer '{k}' has no state yet (never stepped); skipping its checkpoint.")
 
         with raise_across_ranks("DCP save setup"), snapshot.validate_after():
-            optimizer_exports = {k: get_optimizer_state_dict(model_dict[k], v) for k, v in saved_optimizers.items()}
+            optimizer_exports = {
+                k: get_optimizer_state_dict(_optimizer_root(model_dict, k), v) for k, v in saved_optimizers.items()
+            }
             if is_rank0():
                 save_dict = self._scalar_state_dict(scheduler_dict, grad_scaler, callbacks, iteration)
                 save_dict["dcp_manifest"] = {
@@ -930,7 +944,7 @@ class Checkpointer:
                 continue
             logger.info(f"Loading the DCP optimizer dict for key {k}...")
             with raise_across_ranks(f"DCP optimizer load setup {k}"), snapshot.validate_after():
-                optim_state_dict = get_optimizer_state_dict(model_dict[k], v)
+                optim_state_dict = get_optimizer_state_dict(_optimizer_root(model_dict, k), v)
                 current_param_names = set(optim_state_dict.get("state", {}).keys())
                 storage_reader = self.get_storage_reader(checkpoint_path=f"{prefix}.{k}_optim")
                 load_planner = DefaultLoadPlanner(allow_partial_load=True)
@@ -942,7 +956,7 @@ class Checkpointer:
             )
             with raise_across_ranks(f"DCP optimizer load {k}"), snapshot.validate_after():
                 _log_optimizer_coverage(k, current_param_names, load_planner.metadata.state_dict_metadata)
-                set_optimizer_state_dict(model_dict[k], v, optim_state_dict=optim_state_dict)
+                set_optimizer_state_dict(_optimizer_root(model_dict, k), v, optim_state_dict=optim_state_dict)
             logger.success(f"Successfully loaded optimizer state for {k}")
 
         with raise_across_ranks("DCP scalar load"), snapshot.validate_after():

@@ -15,6 +15,7 @@ from fastgen.configs.config import (
 )
 from fastgen.configs.callbacks import BASE_CALLBACKS
 from fastgen.configs.callbacks import GradClip_CALLBACK
+from fastgen.configs.opt import get_optimizer
 from fastgen.methods import PTDModel
 
 
@@ -29,8 +30,10 @@ class LossConfig:
     march_steps: int = 8
     # exponential time shift under which the march nodes are uniform; None spaces them uniformly in time
     march_shift: float | None = None
-    # additional optimizer steps of the curvature heads of the trained hop in every iteration, on the same
-    # gradient: these heads take 1 + inner_steps steps per visit
+    # steps of curve_head_inner_optimizer on the curvature heads of the trained hop after every optimizer
+    # step, each on the exact gradient of the batch's deviation equation at the heads' current weights
+    # (0 disables them); their least-squares statistics need IEEE float32 matmuls, the default
+    # trainer.tf32_matmul=False
     inner_steps: int = 0
     # multimodal networks: divide each modality's loss by its own detached value
     modality_lossnorm: bool = True
@@ -45,6 +48,12 @@ class ModelConfig(BaseModelConfig):
     # None follows net_optimizer and net_scheduler.
     curve_head_optimizer: Optional[DictConfig] = None
     curve_head_scheduler: Optional[DictConfig] = None
+    # Optimizer of the loss_config.inner_steps, with a state of its own next to curve_head_optimizer.
+    curve_head_inner_optimizer: DictConfig = attrs.field(
+        factory=lambda: L(get_optimizer)(
+            model=None, optim_type="adam", lr=1e-4, weight_decay=0.0, betas=(0.9, 0.99), eps=1e-8
+        )
+    )
     # config for losses
     loss_config: LossConfig = attrs.field(factory=LossConfig)
 
